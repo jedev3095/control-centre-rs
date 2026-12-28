@@ -1,0 +1,36 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release
+        run: cargo build --release
+
+      - name: Run tests
+        run: cargo test --release
+
+      - name: Run selftest
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath ".\target\release\ControlCentre.exe" -ArgumentList "--selftest" -Wait -PassThru
+          Get-Content ".\target\release\selftest.log"
+          exit $p.ExitCode
+
+      - name: Upload executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: ControlCentre
+          path: target/release/ControlCentre.exe
