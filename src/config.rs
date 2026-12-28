@@ -175,7 +175,7 @@ impl Config {
         if path.exists() {
             match fs::read_to_string(&path)
                 .ok()
-                .and_then(|txt| serde_json::from_str::<RawConfig>(&txt).ok())
+                .and_then(|txt| serde_json::from_str::<RawConfig>(txt.trim_start_matches('\u{feff}')).ok())
             {
                 Some(raw) if raw.tiles.is_some() => {
                     let mut c = Self {
@@ -232,6 +232,11 @@ impl Config {
             }
             t.col = t.col.clamp(0, COLUMNS - t.w);
             t.row = t.row.clamp(0, MAX_ROWS - t.h);
+            if let Some(ref c) = t.color {
+                if !is_valid_hex_color(c) {
+                    t.color = None;
+                }
+            }
             if placed.iter().any(|p| t.overlaps(p)) && !Layout::find_free(&placed, &mut t) {
                 continue;
             }
@@ -395,8 +400,9 @@ impl LayoutFile {
             ));
         }
         let text = fs::read_to_string(path)?;
-        let contents: Option<LayoutContents> = serde_json::from_str(&text)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "It isn't a layout file."))?;
+        let contents: Option<LayoutContents> =
+            serde_json::from_str(text.trim_start_matches('\u{feff}'))
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "It isn't a layout file."))?;
         let raw_tiles = contents
             .and_then(|c| c.tiles)
             .unwrap_or_default()
@@ -471,6 +477,13 @@ impl LayoutFile {
             .map(|c| if is_hidden_char(c) { '\u{FFFD}' } else { c })
             .collect()
     }
+}
+
+fn is_valid_hex_color(hex: &str) -> bool {
+    let Some(s) = hex.trim().strip_prefix('#') else {
+        return false;
+    };
+    (s.len() == 6 || s.len() == 8) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn is_hidden_char(c: char) -> bool {

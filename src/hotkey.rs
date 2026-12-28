@@ -1,14 +1,17 @@
 use crate::d2d::{parse_color, D2dRenderer, W_BOLD, W_NORMAL, W_SEMIBOLD};
-use windows::core::PCWSTR;
+use std::cell::RefCell;
+use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -27,10 +30,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, GetWindowLongPtrW,
-    LoadCursorW, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
+    LoadCursorW, PostMessageW, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
     UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, IDC_HAND, SM_CXSCREEN,
-    SM_CYSCREEN, SW_SHOW, ULW_ALPHA, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_SETCURSOR, WM_SYSKEYDOWN, WNDCLASSW,
+    SM_CYSCREEN, SW_SHOW, ULW_ALPHA, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_SETCURSOR, WM_SYSKEYDOWN, WNDCLASSW,
     WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -268,10 +271,96 @@ impl Hotkey {
 
 // ---- Standalone ShortcutWindow (rounded layered Direct2D window) -----------
 
+struct ShortcutGfx {
+    _device: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    tex: ID3D11Texture2D,
+    staging: ID3D11Texture2D,
+    d2d: D2dRenderer,
+    _target: ID2D1Bitmap1,
+    width: u32,
+    height: u32,
+}
+
+impl ShortcutGfx {
+    fn new(w: u32, h: u32, dpi: f32) -> Option<Self> {
+        unsafe {
+            let mut device = None;
+            let mut ctx = None;
+            let levels = [D3D_FEATURE_LEVEL_11_0];
+            if D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                windows::Win32::Foundation::HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut ctx),
+            )
+            .is_err()
+            {
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_WARP,
+                    windows::Win32::Foundation::HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut ctx),
+                )
+                .ok()?;
+            }
+            let device = device?;
+            let ctx = ctx?;
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                ..Default::default()
+            };
+            let mut tex: Option<ID3D11Texture2D> = None;
+            device.CreateTexture2D(&desc, None, Some(&mut tex)).ok()?;
+            let tex = tex?;
+
+            let mut sdesc = desc;
+            sdesc.BindFlags = 0;
+            sdesc.Usage = D3D11_USAGE_STAGING;
+            sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            let mut staging = None;
+            device.CreateTexture2D(&sdesc, None, Some(&mut staging)).ok()?;
+            let staging = staging?;
+
+            let surface: IDXGISurface = tex.cast().ok()?;
+            let d2d = D2dRenderer::new(&device).ok()?;
+            let target = d2d.bind_surface(&surface, dpi).ok()?;
+
+            Some(Self {
+                _device: device,
+                ctx,
+                tex,
+                staging,
+                d2d,
+                _target: target,
+                width: w,
+                height: h,
+            })
+        }
+    }
+}
+
 pub struct ShortcutWindow {
     pub hwnd: HWND,
     apply: Box<dyn FnMut(&str) -> bool>,
-    on_close: Box<dyn FnMut(bool)>,
+    on_close: Option<Box<dyn FnOnce(bool)>>,
     shown: String,
     hint: String,
     chosen: Option<String>,
@@ -281,6 +370,7 @@ pub struct ShortcutWindow {
     dpi: f32,
     width_dip: f32,
     height_dip: f32,
+    gfx: Option<ShortcutGfx>,
 }
 
 impl ShortcutWindow {
@@ -289,7 +379,7 @@ impl ShortcutWindow {
     pub fn open(
         current: &str,
         apply: impl FnMut(&str) -> bool + 'static,
-        on_close: impl FnMut(bool) + 'static,
+        on_close: impl FnOnce(bool) + 'static,
     ) -> Option<HWND> {
         let class_w: Vec<u16> = Self::CLASS.encode_utf16().chain(std::iter::once(0)).collect();
         let title_w: Vec<u16> = "Change shortcut\0".encode_utf16().collect();
@@ -306,21 +396,6 @@ impl ShortcutWindow {
 
             let width_dip = 408.0f32;
             let height_dip = 228.0f32;
-
-            let mut state = Box::new(Self {
-                hwnd: HWND::default(),
-                apply: Box::new(apply),
-                on_close: Box::new(on_close),
-                shown: Hotkey::pretty(current),
-                hint: "Press the new keys".to_string(),
-                chosen: None,
-                saved: false,
-                hover_btn: None,
-                down_btn: None,
-                dpi: 96.0,
-                width_dip,
-                height_dip,
-            });
 
             let sw = GetSystemMetrics(SM_CXSCREEN);
             let sh = GetSystemMetrics(SM_CYSCREEN);
@@ -340,18 +415,34 @@ impl ShortcutWindow {
             )
             .ok()?;
 
-            let dpi = GetDpiForWindow(hwnd);
-            state.dpi = if dpi > 0 { dpi as f32 } else { 96.0 };
-            let scale = state.dpi / 96.0;
+            let dpi_u = GetDpiForWindow(hwnd);
+            let dpi = if dpi_u > 0 { dpi_u as f32 } else { 96.0 };
+            let scale = dpi / 96.0;
             let pw = (width_dip * scale).round() as i32;
             let ph = (height_dip * scale).round() as i32;
             let px = (sw - pw) / 2;
             let py = (sh - ph) / 2;
-            state.hwnd = hwnd;
 
-            let raw = Box::into_raw(state);
+            let mut state = ShortcutWindow {
+                hwnd,
+                apply: Box::new(apply),
+                on_close: Some(Box::new(on_close)),
+                shown: Hotkey::pretty(current),
+                hint: "Press the new keys".to_string(),
+                chosen: None,
+                saved: false,
+                hover_btn: None,
+                down_btn: None,
+                dpi,
+                width_dip,
+                height_dip,
+                gfx: ShortcutGfx::new(pw.max(1) as u32, ph.max(1) as u32, dpi),
+            };
+            state.render_layered(Some((px, py)));
+
+            let boxed = Box::new(RefCell::new(state));
+            let raw = Box::into_raw(boxed);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
-            (*raw).render_layered(Some((px, py)));
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
             Some(hwnd)
@@ -395,9 +486,7 @@ impl ShortcutWindow {
 
     fn press(&mut self, vk: u32, mods: u32) {
         if mods == 0 && vk == VK_ESCAPE.0 as u32 {
-            unsafe {
-                let _ = DestroyWindow(self.hwnd);
-            }
+            self.request_close();
             return;
         }
         if mods == 0 && vk == VK_RETURN.0 as u32 {
@@ -418,6 +507,12 @@ impl ShortcutWindow {
         }
     }
 
+    fn request_close(&self) {
+        unsafe {
+            let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+
     fn save(&mut self) {
         let close = match &self.chosen {
             None => true,
@@ -433,16 +528,14 @@ impl ShortcutWindow {
             }
         };
         if close {
-            unsafe {
-                let _ = DestroyWindow(self.hwnd);
-            }
+            self.request_close();
         }
     }
 
-    fn render_layered(&self, pos_override: Option<(i32, i32)>) {
+    fn render_layered(&mut self, pos_override: Option<(i32, i32)>) {
         let scale = self.dpi / 96.0;
-        let w = (self.width_dip * scale).round() as u32;
-        let h = (self.height_dip * scale).round() as u32;
+        let w = (self.width_dip * scale).round().max(1.0) as u32;
+        let h = (self.height_dip * scale).round().max(1.0) as u32;
         let bgra = match self.draw_pixels(w, h) {
             Some(p) => p,
             None => return,
@@ -497,61 +590,19 @@ impl ShortcutWindow {
         }
     }
 
-    fn draw_pixels(&self, w: u32, h: u32) -> Option<Vec<u8>> {
-        use windows::core::Interface;
+    fn draw_pixels(&mut self, w: u32, h: u32) -> Option<Vec<u8>> {
+        if self
+            .gfx
+            .as_ref()
+            .is_none_or(|g| g.width != w || g.height != h)
+        {
+            self.gfx = ShortcutGfx::new(w, h, self.dpi);
+        }
+        let r_cancel = self.cancel_rect();
+        let r_save = self.save_rect();
+        let gfx = self.gfx.as_ref()?;
+        let d2d = &gfx.d2d;
         unsafe {
-            let mut device = None;
-            let mut ctx = None;
-            let levels = [D3D_FEATURE_LEVEL_11_0];
-            if D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                windows::Win32::Foundation::HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&levels),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut ctx),
-            )
-            .is_err()
-            {
-                D3D11CreateDevice(
-                    None,
-                    D3D_DRIVER_TYPE_WARP,
-                    windows::Win32::Foundation::HMODULE::default(),
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    Some(&levels),
-                    D3D11_SDK_VERSION,
-                    Some(&mut device),
-                    None,
-                    Some(&mut ctx),
-                )
-                .ok()?;
-            }
-            let device = device?;
-            let ctx = ctx?;
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: w,
-                Height: h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-                ..Default::default()
-            };
-            let mut tex: Option<ID3D11Texture2D> = None;
-            device.CreateTexture2D(&desc, None, Some(&mut tex)).ok()?;
-            let tex = tex?;
-            let surface: IDXGISurface = tex.cast().ok()?;
-            let d2d = D2dRenderer::new(&device).ok()?;
-            let _target = d2d.bind_surface(&surface, self.dpi).ok()?;
-
             d2d.dc.BeginDraw();
             d2d.dc.Clear(Some(&windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
                 r: 0.0,
@@ -626,7 +677,6 @@ impl ShortcutWindow {
                 dim,
             );
 
-            let r_cancel = self.cancel_rect();
             let cancel_bg = if self.hover_btn == Some(0) {
                 parse_color(Some("#3DFFFFFF"), "#FFFFFF")
             } else {
@@ -647,7 +697,6 @@ impl ShortcutWindow {
                 white,
             );
 
-            let r_save = self.save_rect();
             let save_bg = if self.hover_btn == Some(1) {
                 parse_color(Some("#2494FF"), "#0A84FF")
             } else {
@@ -668,18 +717,16 @@ impl ShortcutWindow {
                 white,
             );
 
-            d2d.dc.EndDraw(None, None).ok()?;
+            if d2d.dc.EndDraw(None, None).is_err() {
+                self.gfx = None;
+                return None;
+            }
 
-            let mut sdesc = desc;
-            sdesc.BindFlags = 0;
-            sdesc.Usage = D3D11_USAGE_STAGING;
-            sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-            let mut staging = None;
-            device.CreateTexture2D(&sdesc, None, Some(&mut staging)).ok()?;
-            let staging = staging?;
-            ctx.CopyResource(&staging, &tex);
+            gfx.ctx.CopyResource(&gfx.staging, &gfx.tex);
             let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-            ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map)).ok()?;
+            gfx.ctx
+                .Map(&gfx.staging, 0, D3D11_MAP_READ, 0, Some(&mut map))
+                .ok()?;
             let mut out = vec![0u8; (w * h * 4) as usize];
             let src = map.pData as *const u8;
             let row = (w * 4) as usize;
@@ -687,7 +734,7 @@ impl ShortcutWindow {
                 let s = std::slice::from_raw_parts(src.add(y * map.RowPitch as usize), row);
                 out[y * row..(y + 1) * row].copy_from_slice(s);
             }
-            ctx.Unmap(&staging, 0);
+            gfx.ctx.Unmap(&gfx.staging, 0);
             Some(out)
         }
     }
@@ -698,11 +745,27 @@ impl ShortcutWindow {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ShortcutWindow;
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<ShortcutWindow>;
         if ptr.is_null() {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
-        let this = &mut *ptr;
+        if msg == WM_NCDESTROY {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let boxed = Box::from_raw(ptr);
+            let mut state = boxed.into_inner();
+            let saved = state.saved;
+            if let Some(cb) = state.on_close.take() {
+                cb(saved);
+            }
+            return LRESULT(0);
+        }
+        if msg == WM_CLOSE {
+            let _ = DestroyWindow(hwnd);
+            return LRESULT(0);
+        }
+        let Ok(mut this) = (*ptr).try_borrow_mut() else {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        };
         match msg {
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let vk = wparam.0 as u32;
@@ -755,26 +818,14 @@ impl ShortcutWindow {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 let hit = this.hit_button(x, y);
-                if hit.is_some() && hit == this.down_btn {
+                let down = this.down_btn.take();
+                if hit.is_some() && hit == down {
                     match hit {
-                        Some(0) => {
-                            let _ = DestroyWindow(hwnd);
-                        }
+                        Some(0) => this.request_close(),
                         Some(1) => this.save(),
                         _ => {}
                     }
                 }
-                this.down_btn = None;
-                LRESULT(0)
-            }
-            WM_CLOSE => {
-                let _ = DestroyWindow(hwnd);
-                LRESULT(0)
-            }
-            WM_DESTROY => {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                let mut boxed = Box::from_raw(ptr);
-                (boxed.on_close)(boxed.saved);
                 LRESULT(0)
             }
             WM_NCHITTEST => DefWindowProcW(hwnd, msg, wparam, lparam),

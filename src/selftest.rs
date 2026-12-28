@@ -1,5 +1,6 @@
 use crate::bluetooth::BluetoothDevices;
 use crate::config::{Catalog, Config, Layout, LayoutFile, TileConfig, COLUMNS, MAX_ROWS};
+use crate::d2d::parse_color;
 use crate::hotkey::{try_hotkey, Hotkey, MOD_CTRL, MOD_SHIFT};
 use crate::overlay::Overlay;
 use crate::switches::NightLight;
@@ -78,17 +79,25 @@ pub fn run_selftest() -> i32 {
         && valid_layout(&full);
     check("growing a tile on a full board is rejected unchanged", rejected);
 
-    // 4. Bad config is repaired
+    // 4. Bad config is repaired (including non-ASCII / invalid tile colors)
     let mut bad = Config::empty();
     bad.scale = f64::NAN;
     bad.blur = 99.0;
     bad.tiles.push(TileConfig::new("nope", 0, 0, 1, 1));
     bad.tiles.push(TileConfig::new("volume", 99, -5, 7, 7));
-    bad.tiles.push(TileConfig::new("volume", 7, 0, 1, 2));
+    let mut bad_col = TileConfig::new("volume", 7, 0, 1, 2);
+    bad_col.color = Some("#a\u{00E9}aaa".to_string());
+    bad.tiles.push(bad_col);
     bad.sanitise();
+    let parsed_bad = parse_color(Some("#a\u{00E9}aaa"), "#0A84FF");
     check(
         "bad config is repaired",
-        bad.scale == 1.0 && bad.blur == 2.0 && bad.tiles.len() == 2 && valid_layout(&bad),
+        bad.scale == 1.0
+            && bad.blur == 2.0
+            && bad.tiles.len() == 2
+            && bad.tiles.iter().all(|t| t.color.is_none())
+            && (parsed_bad.b - 1.0).abs() < 1e-4
+            && valid_layout(&bad),
     );
 
     // 5. Hotkey checks
@@ -245,6 +254,14 @@ pub fn run_selftest() -> i32 {
         LayoutFile::plain(Some("a\u{202E}b\nc")) == "a\u{FFFD}b\u{FFFD}c"
             && LayoutFile::plain(None).is_empty(),
     );
+
+    // UTF-8 BOM in exported layout file is tolerated cleanly
+    let bom_file = folder.join("bom_layout.json");
+    let _ = std::fs::write(&bom_file, format!("\u{FEFF}{text}"));
+    let bom_ok = LayoutFile::read(&bom_file)
+        .map(|t| t.len() == original.tiles.len())
+        .unwrap_or(false);
+    check("layout import tolerates UTF-8 BOM", bom_ok);
 
     let _ = std::fs::remove_dir_all(&folder);
 

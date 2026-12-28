@@ -4,8 +4,15 @@ SamplerState smooth : register(s0);
 cbuffer Data : register(b0)
 {
     float4 rect;     // glass: x, y, width, height
-    float4 shape;    // glass: radius, bevel, pixel density. blur: step x, step y, sigma
-    float4 screen;   // width, height, mip level to read when blurring, how far open (0 to 1)
+    float4 shape;    // glass: radius, bevel, pixel density. blur: step x, step y, tap count. bg: dim in .w
+    float4 screen;   // width, height, mip level, how far open (0 to 1)
+};
+
+cbuffer BlurKernel : register(b1)
+{
+    // Paired bilinear tap offsets (in texel steps) and normalized weights; tap 0 is center (offset 0).
+    float4 k_offsets[4]; // up to 16 taps (covers sigma up to ~12)
+    float4 k_weights[4];
 };
 
 float4 Full(uint id : SV_VertexID) : SV_Position
@@ -31,27 +38,32 @@ float4 Downsample4x(float4 position : SV_Position) : SV_Target
     return sum * 0.25;
 }
 
-// One direction of a Gaussian blur; also used to shrink, so it samples by position.
+// Precomputed paired-bilinear Gaussian blur (~45% fewer texture fetches, zero per-pixel exp()).
 float4 Blur(float4 position : SV_Position) : SV_Target
 {
     float2 uv = position.xy / screen.xy;
-    int reach = (int)ceil(shape.z * 2.5);
-    float4 sum = 0;
-    float total = 0;
-    for (int i = -reach; i <= reach; i++)
+    int taps = (int)shape.z;
+    float4 sum = image.SampleLevel(smooth, uv, 0) * k_weights[0].x;
+    for (int i = 1; i < taps; i++)
     {
-        float weight = exp(-0.5 * i * i / (shape.z * shape.z));
-        sum += image.SampleLevel(smooth, uv + shape.xy * i, screen.z) * weight;
-        total += weight;
+        int v = i >> 2;
+        int c = i & 3;
+        float off = k_offsets[v][c];
+        float w = k_weights[v][c];
+        float2 delta = shape.xy * off;
+        sum += (image.SampleLevel(smooth, uv + delta, 0) + image.SampleLevel(smooth, uv - delta, 0)) * w;
     }
-    return sum / total;
+    return sum;
 }
 
 float4 Background(float4 position : SV_Position) : SV_Target
 {
     float3 c = image.SampleLevel(smooth, position.xy / screen.xy, 0).rgb;
     float3 before = original.Load(int3(position.xy, 0)).rgb;
-    return float4(lerp(before, Grade(c, 1.25, 0.76, 6), screen.w), 1);
+    float3 out_c = lerp(before, Grade(c, 1.25, 0.76, 6), screen.w);
+    // Optional dim overlay (#14000000 -> alpha ~0.07843) folded directly into background pass.
+    out_c *= (1.0 - shape.w * screen.w);
+    return float4(out_c, 1);
 }
 
 // A rounded slab of glass: the background bends and splits colour near the rim,
@@ -88,9 +100,10 @@ float4 Glass(float4 position : SV_Position) : SV_Target
     return float4(c * alpha, alpha);
 }
 
+// Blits the cached full-screen UI texture over the backbuffer (clipped by viewport to active UI bounds).
 float4 BlitUi(float4 position : SV_Position) : SV_Target
 {
-    return image.Load(int3(position.xy, 0)) * screen.w;
+    return image.Load(int3(int2(position.xy), 0)) * screen.w;
 }
 
 // Samples a 4x4 block around each output pixel to detect any real desktop change between t0 and t1.
@@ -108,6 +121,24 @@ float4 Diff(float4 position : SV_Position) : SV_Target
             float3 b = original.SampleLevel(smooth, uv, 0).rgb;
             float3 d = abs(a - b);
             m = max(m, max(d.r, max(d.g, d.b)));
+        }
+    }
+    return float4(m, m, m, 1);
+}
+
+// GPU reduction to detect whether an incoming DXGI capture texture is completely black.
+float4 BlankCheck(float4 position : SV_Position) : SV_Target
+{
+    float2 cell = 1.0 / screen.xy;
+    float2 base = (position.xy - 0.5) * cell;
+    float m = 0;
+    for (int dy = 0; dy < 4; dy++)
+    {
+        for (int dx = 0; dx < 4; dx++)
+        {
+            float2 uv = base + float2((dx + 0.5) * 0.25, (dy + 0.5) * 0.25) * cell;
+            float3 a = image.SampleLevel(smooth, uv, 0).rgb;
+            m = max(m, max(a.r, max(a.g, a.b)));
         }
     }
     return float4(m, m, m, 1);

@@ -27,7 +27,11 @@ impl BrightnessKeys {
         }
     }
 
-    pub fn listen(&self, on: bool) -> bool {
+    pub fn listen(&mut self, on: bool) -> bool {
+        if !on {
+            self.layouts.clear();
+            self.held.clear();
+        }
         let device = RAWINPUTDEVICE {
             usUsagePage: CONSUMER_PAGE,
             usUsage: 1,
@@ -39,8 +43,8 @@ impl BrightnessKeys {
         }
     }
 
-    /// Processes `WM_INPUT` `lparam`. Returns `Some(+1)` or `Some(-1)` when a brightness key is pressed.
-    pub fn input(&mut self, lparam: isize) -> Option<i32> {
+    /// Processes `WM_INPUT` `lparam`. Returns accumulated signed steps (e.g. +1, -1, +2) across batched reports.
+    pub fn input(&mut self, lparam: isize) -> i32 {
         let handle = HRAWINPUT(lparam as _);
         let header_size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
         let mut size = 0u32;
@@ -48,7 +52,7 @@ impl BrightnessKeys {
             GetRawInputData(handle, RID_INPUT, None, &mut size, header_size);
         }
         if (size as usize) < (header_size as usize) + 8 {
-            return None;
+            return 0;
         }
         let mut data = vec![0u8; size as usize];
         let got = unsafe {
@@ -61,21 +65,23 @@ impl BrightnessKeys {
             )
         };
         if got != size {
-            return None;
+            return 0;
         }
-        let dw_type = u32::from_le_bytes(data[0..4].try_into().ok()?);
+        let Ok(dw_bytes) = data[0..4].try_into() else { return 0 };
+        let dw_type = u32::from_le_bytes(dw_bytes);
         if dw_type != 2 {
             // RIM_TYPEHID == 2
-            return None;
+            return 0;
         }
-        let dev_ptr = isize::from_le_bytes(data[8..8 + std::mem::size_of::<isize>()].try_into().ok()?);
+        let Ok(dev_bytes) = data[8..8 + std::mem::size_of::<isize>()].try_into() else { return 0 };
+        let dev_ptr = isize::from_le_bytes(dev_bytes);
         if !self.layouts.contains_key(&dev_ptr) {
             let mut len = 0u32;
             unsafe {
                 GetRawInputDeviceInfoW(HANDLE(dev_ptr as _), RIDI_PREPARSEDDATA, None, &mut len);
             }
             if len == 0 {
-                return None;
+                return 0;
             }
             let mut layout = vec![0u8; len as usize];
             let res = unsafe {
@@ -87,21 +93,23 @@ impl BrightnessKeys {
                 )
             };
             if res == u32::MAX {
-                return None;
+                return 0;
             }
             self.layouts.insert(dev_ptr, layout);
         }
-        let layout = self.layouts.get(&dev_ptr)?;
+        let Some(layout) = self.layouts.get(&dev_ptr) else { return 0 };
         let h = header_size as usize;
-        let each = i32::from_le_bytes(data[h..h + 4].try_into().ok()?) as usize;
-        let count = i32::from_le_bytes(data[h + 4..h + 8].try_into().ok()?) as usize;
+        let Ok(each_b) = data[h..h + 4].try_into() else { return 0 };
+        let Ok(count_b) = data[h + 4..h + 8].try_into() else { return 0 };
+        let each = i32::from_le_bytes(each_b).max(0) as usize;
+        let count = i32::from_le_bytes(count_b).max(0) as usize;
         if each == 0 {
-            return None;
+            return 0;
         }
-        let mut result = None;
+        let mut steps = 0i32;
         for i in 0..count {
-            let start = h + 8 + each * i;
-            let end = start + each;
+            let start = h + 8 + each.saturating_mul(i);
+            let Some(end) = start.checked_add(each) else { break };
             if end > data.len() {
                 break;
             }
@@ -109,10 +117,10 @@ impl BrightnessKeys {
             if dir == 0 {
                 self.held.remove(&dev_ptr);
             } else if self.held.insert(dev_ptr) {
-                result = Some(dir);
+                steps += dir;
             }
         }
-        result
+        steps
     }
 
     pub fn direction(layout: &[u8], report: &[u8]) -> i32 {

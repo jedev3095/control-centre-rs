@@ -25,6 +25,7 @@ use crate::overlay::{
     capture_screen_bgra, generate_preview_wallpaper, log_error, monitor_bounds_at_cursor, Overlay,
 };
 use crate::system_controls::{Shell, SystemToggles};
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
@@ -38,8 +39,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, GetCurrentProcess, GetProcessTimes, SetEvent, WaitForSingleObject,
-    INFINITE,
+    CreateEventW, CreateMutexW, GetCurrentProcess, GetProcessTimes, SetEvent,
+    WaitForMultipleObjects, INFINITE,
 };
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -51,10 +52,10 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-    IsWindow, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-    SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, GWLP_USERDATA, HICON, ICONINFO,
-    MF_CHECKED, MF_STRING, MF_UNCHECKED, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND,
-    WM_HOTKEY, WM_INPUT, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+    IsWindow, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, GWLP_USERDATA,
+    HICON, ICONINFO, MF_CHECKED, MF_STRING, MF_UNCHECKED, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    WM_APP, WM_COMMAND, WM_HOTKEY, WM_INPUT, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
 };
 
 const INSTANCE_ID: &str = "Local\\ControlCentre.9f2c";
@@ -141,50 +142,65 @@ fn run_app(args: &[String]) -> i32 {
 
     let msg_hwnd = create_message_window();
     let hotkey = Hotkey::new(msg_hwnd);
-    let brightness_keys = BrightnessKeys::new(msg_hwnd);
-    if overlay.config.brightness_keys {
+    let mut brightness_keys = BrightnessKeys::new(msg_hwnd);
+    if overlay.with_config(|c| c.brightness_keys) {
         brightness_keys.listen(true);
     }
 
     let tray_icon = create_tray_icon();
-    add_tray_icon(msg_hwnd, tray_icon);
+    add_tray_icon_with_retry(msg_hwnd, tray_icon);
 
-    if !hotkey.set(&overlay.config.hotkey) {
+    let initial_hotkey = overlay.with_config(|c| c.hotkey.clone());
+    if !hotkey.set(&initial_hotkey) {
         show_balloon_warning(
             msg_hwnd,
             "Control Centre",
             &format!(
                 "The shortcut {} is unavailable. Right-click the tray icon to change it.",
-                overlay.config.hotkey
+                initial_hotkey
             ),
         );
     }
 
-    // Watch toggle event from second launches in a background thread.
+    // Watch toggle event from second launches in a background thread with clean stop event.
     let signal_handle = signal.ok();
-    if let Some(ev) = signal_handle {
+    let stop_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.ok();
+    let watcher_thread = if let (Some(ev), Some(stop)) = (signal_handle, stop_event) {
         let ev_raw = ev.0 as isize;
+        let stop_raw = stop.0 as isize;
         let hwnd_raw = msg_hwnd.0 as isize;
-        std::thread::spawn(move || loop {
-            let res = unsafe { WaitForSingleObject(HANDLE(ev_raw as _), INFINITE) };
-            if res.0 != 0 {
+        Some(std::thread::spawn(move || loop {
+            let handles = [HANDLE(ev_raw as _), HANDLE(stop_raw as _)];
+            let res = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+            if res.0 == 0 {
+                unsafe {
+                    let _ = PostMessageW(HWND(hwnd_raw as _), WM_APP_TOGGLE, WPARAM(0), LPARAM(0));
+                }
+            } else {
                 break;
             }
-            unsafe {
-                let _ = PostMessageW(HWND(hwnd_raw as _), WM_APP_TOGGLE, WPARAM(0), LPARAM(0));
-            }
-        });
-    }
+        }))
+    } else {
+        None
+    };
 
-    let mut host = Box::new(AppHost {
+    let taskbar_created_msg = unsafe {
+        let w = to_wide("TaskbarCreated");
+        RegisterWindowMessageW(PCWSTR(w.as_ptr()))
+    };
+
+    let host = Box::new(RefCell::new(AppHost {
         msg_hwnd,
+        tray_icon,
+        taskbar_created_msg,
         overlay,
         hotkey,
         brightness_keys,
         shortcut_hwnd: None,
-    });
+    }));
+    let host_raw = Box::into_raw(host);
     unsafe {
-        SetWindowLongPtrW(msg_hwnd, GWLP_USERDATA, host.as_mut() as *mut AppHost as isize);
+        SetWindowLongPtrW(msg_hwnd, GWLP_USERDATA, host_raw as isize);
     }
 
     let background = args.iter().any(|a| a == "--background");
@@ -207,8 +223,21 @@ fn run_app(args: &[String]) -> i32 {
         SetWindowLongPtrW(msg_hwnd, GWLP_USERDATA, 0);
     }
 
-    host.hotkey.clear();
+    // Stop and join watcher thread BEFORE closing its wait handles.
+    if let Some(stop) = stop_event {
+        unsafe {
+            let _ = SetEvent(stop);
+        }
+    }
+    if let Some(t) = watcher_thread {
+        let _ = t.join();
+    }
+
+    let host_box = unsafe { Box::from_raw(host_raw) };
+    let host_inner = host_box.into_inner();
+    host_inner.hotkey.clear();
     remove_tray_icon(msg_hwnd);
+    drop(host_inner);
     unsafe {
         let _ = DestroyIcon(tray_icon);
         if let Ok(m) = mutex {
@@ -217,12 +246,17 @@ fn run_app(args: &[String]) -> i32 {
         if let Some(ev) = signal_handle {
             let _ = CloseHandle(ev);
         }
+        if let Some(stop) = stop_event {
+            let _ = CloseHandle(stop);
+        }
     }
     0
 }
 
 struct AppHost {
     msg_hwnd: HWND,
+    tray_icon: HICON,
+    taskbar_created_msg: u32,
     overlay: Box<Overlay>,
     hotkey: Hotkey,
     brightness_keys: BrightnessKeys,
@@ -230,33 +264,39 @@ struct AppHost {
 }
 
 impl AppHost {
-    fn open_shortcut_dialog(&mut self) {
-        if let Some(h) = self.shortcut_hwnd {
-            if unsafe { IsWindow(h).as_bool() } {
-                unsafe {
-                    let _ = SetForegroundWindow(h);
+    fn open_shortcut_dialog(host_ptr: *const RefCell<AppHost>) {
+        let (msg_hwnd, current) = {
+            let mut host = unsafe { (*host_ptr).borrow_mut() };
+            if let Some(h) = host.shortcut_hwnd {
+                if unsafe { IsWindow(h).as_bool() } {
+                    drop(host);
+                    unsafe {
+                        let _ = SetForegroundWindow(h);
+                    }
+                    return;
                 }
-                return;
+                host.shortcut_hwnd = None;
             }
-            self.shortcut_hwnd = None;
-        }
-        if self.overlay.visible {
-            self.overlay.dismiss();
-        }
-        self.hotkey.clear();
-        let current = self.overlay.config.hotkey.clone();
-        let host_ptr = self as *mut AppHost as usize;
-        let msg_hwnd_raw = self.msg_hwnd.0 as isize;
+            if host.overlay.is_visible() {
+                host.overlay.dismiss();
+            }
+            host.hotkey.clear();
+            (host.msg_hwnd, host.overlay.with_config(|c| c.hotkey.clone()))
+        };
+        let host_addr = host_ptr as usize;
+        let msg_hwnd_raw = msg_hwnd.0 as isize;
         let hwnd = ShortcutWindow::open(
             &current,
             move |text| {
-                let host = unsafe { &mut *(host_ptr as *mut AppHost) };
+                let mut host = unsafe { (*(host_addr as *const RefCell<AppHost>)).borrow_mut() };
                 if !host.hotkey.set(text) {
                     host.hotkey.clear();
                     return false;
                 }
-                host.overlay.config.hotkey = text.to_string();
-                host.overlay.config.save();
+                host.overlay.with_config_mut(|c| {
+                    c.hotkey = text.to_string();
+                    c.save();
+                });
                 true
             },
             move |saved| {
@@ -270,45 +310,61 @@ impl AppHost {
                 }
             },
         );
-        self.shortcut_hwnd = hwnd;
+        let mut host = unsafe { (*host_ptr).borrow_mut() };
+        if hwnd.is_some() {
+            host.shortcut_hwnd = hwnd;
+        } else {
+            // Restore original hotkey if dialog creation failed.
+            let hk = host.overlay.with_config(|c| c.hotkey.clone());
+            host.hotkey.set(&hk);
+        }
     }
 
-    fn show_tray_menu(&self) {
-        unsafe {
-            let Ok(menu) = CreatePopupMenu() else {
-                return;
-            };
-            let add_item = |id: usize, text: &str, checked: Option<bool>| {
-                let w = to_wide(text);
-                let flags = match checked {
-                    Some(true) => MF_STRING | MF_CHECKED,
-                    Some(false) => MF_STRING | MF_UNCHECKED,
-                    None => MF_STRING,
-                };
-                let _ = AppendMenuW(menu, flags, id, PCWSTR(w.as_ptr()));
-            };
-            add_item(CMD_OPEN, "Open", None);
-            add_item(CMD_STARTUP, "Start with Windows", Some(SystemToggles::start_with_windows()));
-            add_item(CMD_LIVE, "Live background", Some(self.overlay.config.live));
-            add_item(CMD_KEYS, "Keyboard brightness keys", Some(self.overlay.config.brightness_keys));
-            add_item(CMD_FOLDER, "Settings folder", None);
-            add_item(CMD_SHORTCUT, "Change shortcut\u{2026}", None);
-            add_item(CMD_QUIT, "Quit", None);
+    fn build_tray_menu_state(&self) -> (HWND, bool, bool, bool) {
+        (
+            self.msg_hwnd,
+            SystemToggles::start_with_windows(),
+            self.overlay.with_config(|c| c.live),
+            self.overlay.with_config(|c| c.brightness_keys),
+        )
+    }
+}
 
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.msg_hwnd);
-            let _ = TrackPopupMenu(
-                menu,
-                TPM_LEFTALIGN | TPM_BOTTOMALIGN,
-                pt.x,
-                pt.y,
-                0,
-                self.msg_hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
-        }
+fn show_tray_menu_unborrowed(msg_hwnd: HWND, startup: bool, live: bool, keys: bool) {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        let add_item = |id: usize, text: &str, checked: Option<bool>| {
+            let w = to_wide(text);
+            let flags = match checked {
+                Some(true) => MF_STRING | MF_CHECKED,
+                Some(false) => MF_STRING | MF_UNCHECKED,
+                None => MF_STRING,
+            };
+            let _ = AppendMenuW(menu, flags, id, PCWSTR(w.as_ptr()));
+        };
+        add_item(CMD_OPEN, "Open", None);
+        add_item(CMD_STARTUP, "Start with Windows", Some(startup));
+        add_item(CMD_LIVE, "Live background", Some(live));
+        add_item(CMD_KEYS, "Keyboard brightness keys", Some(keys));
+        add_item(CMD_FOLDER, "Settings folder", None);
+        add_item(CMD_SHORTCUT, "Change shortcut\u{2026}", None);
+        add_item(CMD_QUIT, "Quit", None);
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(msg_hwnd);
+        let _ = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            0,
+            msg_hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
     }
 }
 
@@ -346,73 +402,113 @@ unsafe extern "system" fn msg_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppHost;
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<AppHost>;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
-    let host = &mut *ptr;
+    // Check TaskbarCreated (Explorer restart) to restore tray icon.
+    let taskbar_msg = (*ptr).try_borrow().map(|h| h.taskbar_created_msg).unwrap_or(0);
+    if taskbar_msg != 0 && msg == taskbar_msg {
+        if let Ok(h) = (*ptr).try_borrow() {
+            add_tray_icon_with_retry(h.msg_hwnd, h.tray_icon);
+        }
+        return LRESULT(0);
+    }
+
     match msg {
         WM_HOTKEY => {
-            host.overlay.toggle();
+            if let Ok(mut host) = (*ptr).try_borrow_mut() {
+                host.overlay.toggle();
+            }
             LRESULT(0)
         }
         WM_INPUT => {
-            if let Some(dir) = host.brightness_keys.input(lparam.0) {
-                host.overlay.step_brightness(dir);
+            if let Ok(mut host) = (*ptr).try_borrow_mut() {
+                let steps = host.brightness_keys.input(lparam.0);
+                if steps != 0 {
+                    host.overlay.step_brightness(steps);
+                }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_APP_TOGGLE => {
-            host.overlay.toggle_from_click(1000);
+            if let Ok(mut host) = (*ptr).try_borrow_mut() {
+                host.overlay.toggle_from_click(1000);
+            }
             LRESULT(0)
         }
         WM_APP_OPEN => {
-            host.overlay.open();
+            if let Ok(mut host) = (*ptr).try_borrow_mut() {
+                host.overlay.open();
+            }
             LRESULT(0)
         }
         WM_APP_WARMUP => {
-            host.overlay.warm_up();
+            if let Ok(mut host) = (*ptr).try_borrow_mut() {
+                host.overlay.warm_up();
+            }
             LRESULT(0)
         }
         WM_APP_SHORTCUT_CLOSED => {
-            host.shortcut_hwnd = None;
-            if wparam.0 == 0 {
-                host.hotkey.set(&host.overlay.config.hotkey);
+            if let Ok(mut host) = (*ptr).try_borrow_mut() {
+                host.shortcut_hwnd = None;
+                if wparam.0 == 0 {
+                    let hk = host.overlay.with_config(|c| c.hotkey.clone());
+                    host.hotkey.set(&hk);
+                }
             }
             LRESULT(0)
         }
         WM_APP_TRAY => {
             let ev = (lparam.0 & 0xFFFF) as u32;
             if ev == WM_LBUTTONUP {
-                host.overlay.toggle_from_click(500);
+                if let Ok(mut host) = (*ptr).try_borrow_mut() {
+                    host.overlay.toggle_from_click(500);
+                }
             } else if ev == WM_RBUTTONUP {
-                host.show_tray_menu();
+                // Drop borrow BEFORE TrackPopupMenu pumps nested messages!
+                let menu_state = (*ptr).try_borrow().ok().map(|h| h.build_tray_menu_state());
+                if let Some((mh, startup, live, keys)) = menu_state {
+                    show_tray_menu_unborrowed(mh, startup, live, keys);
+                }
             }
             LRESULT(0)
         }
         WM_COMMAND => {
             match wparam.0 & 0xFFFF {
-                CMD_OPEN => host.overlay.open(),
+                CMD_OPEN => {
+                    if let Ok(mut host) = (*ptr).try_borrow_mut() {
+                        host.overlay.open();
+                    }
+                }
                 CMD_STARTUP => {
                     let next = !SystemToggles::start_with_windows();
                     SystemToggles::set_start_with_windows(next);
                 }
                 CMD_LIVE => {
-                    host.overlay.config.live = !host.overlay.config.live;
-                    host.overlay.config.save();
+                    if let Ok(mut host) = (*ptr).try_borrow_mut() {
+                        host.overlay.with_config_mut(|c| {
+                            c.live = !c.live;
+                            c.save();
+                        });
+                    }
                 }
                 CMD_KEYS => {
-                    let next = !host.overlay.config.brightness_keys;
-                    host.brightness_keys.listen(next);
-                    host.overlay.config.brightness_keys = next;
-                    host.overlay.config.save();
+                    if let Ok(mut host) = (*ptr).try_borrow_mut() {
+                        let next = host.overlay.with_config_mut(|c| {
+                            c.brightness_keys = !c.brightness_keys;
+                            c.save();
+                            c.brightness_keys
+                        });
+                        host.brightness_keys.listen(next);
+                    }
                 }
                 CMD_FOLDER => {
                     let folder = Config::folder();
                     let _ = std::fs::create_dir_all(&folder);
                     Shell::open(&folder.to_string_lossy(), None);
                 }
-                CMD_SHORTCUT => host.open_shortcut_dialog(),
+                CMD_SHORTCUT => AppHost::open_shortcut_dialog(ptr),
                 CMD_QUIT => PostQuitMessage(0),
                 _ => {}
             }
@@ -482,7 +578,7 @@ fn create_tray_icon() -> HICON {
     }
 }
 
-fn add_tray_icon(hwnd: HWND, icon: HICON) {
+fn add_tray_icon_with_retry(hwnd: HWND, icon: HICON) {
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
@@ -496,7 +592,12 @@ fn add_tray_icon(hwnd: HWND, icon: HICON) {
     let n = tip.len().min(nid.szTip.len() - 1);
     nid.szTip[..n].copy_from_slice(&tip[..n]);
     unsafe {
-        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        for _ in 0..3 {
+            if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
     }
 }
 
@@ -594,7 +695,7 @@ fn gpu_test_cmd(path: &str) -> i32 {
 /// `--livetest out.txt`
 fn live_test_cmd(path: &str) -> i32 {
     let mut overlay = Overlay::new(Config::load());
-    overlay.skip_unchanged = false;
+    overlay.set_skip_unchanged(false);
     let screen = monitor_bounds_at_cursor();
 
     let screen_brightness = || -> f64 {
@@ -672,21 +773,21 @@ fn live_test_cmd(path: &str) -> i32 {
     overlay.open();
     pump_for(Duration::from_secs(1));
 
-    let start = overlay.live_frames;
+    let start = overlay.live_frames();
     let cpu0 = process_cpu_secs();
     pump_for(Duration::from_secs(4));
-    let frames = overlay.live_frames.saturating_sub(start);
+    let frames = overlay.live_frames().saturating_sub(start);
     let used = (process_cpu_secs() - cpu0) / 4.0;
     let during = screen_brightness();
     let seen = overlay.gpu_captured_brightness();
 
-    overlay.skip_unchanged = true;
+    overlay.set_skip_unchanged(true);
     let idle_cpu0 = process_cpu_secs();
-    let idle_start = overlay.live_frames;
+    let idle_start = overlay.live_frames();
     pump_for(Duration::from_secs(4));
     let idle = (process_cpu_secs() - idle_cpu0) / 4.0;
-    let idle_frames = overlay.live_frames.saturating_sub(idle_start);
-    let open = overlay.visible;
+    let idle_frames = overlay.live_frames().saturating_sub(idle_start);
+    let open = overlay.is_visible();
     overlay.dismiss();
     pump_for(Duration::from_millis(250));
 

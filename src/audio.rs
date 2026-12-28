@@ -345,15 +345,15 @@ impl Audio {
         }
     }
 
-    pub fn apps() -> Vec<AudioApp> {
+    pub fn apps_for_outputs(outputs_in: &[AudioOutput]) -> Vec<AudioApp> {
         let mut apps: HashMap<String, AudioApp> = HashMap::new();
-        let mut outputs = Self::outputs();
+        let mut outputs: Vec<&AudioOutput> = outputs_in.iter().collect();
         outputs.sort_by_key(|o| !o.is_default);
         unsafe {
             let Some(e) = Self::enumerator() else {
                 return Vec::new();
             };
-            for output in &outputs {
+            for output in outputs {
                 let w = to_wide(&output.id);
                 let Ok(dev) = e.GetDevice(PCWSTR(w.as_ptr())) else {
                     continue;

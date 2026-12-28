@@ -37,6 +37,13 @@ pub struct GlassShape {
     pub bevel: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureOutcome {
+    Unchanged,
+    Fresh,
+    NeedsReconfigure,
+}
+
 const VS_FULL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/full.vs.dxbc"));
 const PS_DOWNSAMPLE4X: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/downsample4x.ps.dxbc"));
 const PS_BLUR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/blur.ps.dxbc"));
@@ -44,6 +51,7 @@ const PS_BACKGROUND: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/backgroun
 const PS_GLASS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/glass.ps.dxbc"));
 const PS_BLIT_UI: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/blit_ui.ps.dxbc"));
 const PS_DIFF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/diff.ps.dxbc"));
+const PS_BLANK_CHECK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/blank_check.ps.dxbc"));
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -60,6 +68,54 @@ struct ShaderData {
     screen_height: f32,
     mip: f32,
     amount: f32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct BlurKernelData {
+    offsets: [f32; 16],
+    weights: [f32; 16],
+}
+
+fn build_paired_gaussian(sigma: f32) -> (BlurKernelData, u32) {
+    let reach = (sigma * 2.5).ceil().clamp(1.0, 28.0) as usize;
+    let inv2s2 = -0.5 / (sigma * sigma).max(1e-4);
+    let mut raw = vec![0.0f32; reach + 1];
+    let mut total = 0.0f32;
+    for (i, w) in raw.iter_mut().enumerate() {
+        let g = (inv2s2 * (i as f32) * (i as f32)).exp();
+        *w = g;
+        total += if i == 0 { g } else { 2.0 * g };
+    }
+    for w in &mut raw {
+        *w /= total;
+    }
+
+    let mut data = BlurKernelData::default();
+    data.offsets[0] = 0.0;
+    data.weights[0] = raw[0];
+    let mut taps = 1usize;
+    let mut i = 1usize;
+    while i <= reach && taps < 16 {
+        if i + 1 <= reach {
+            let w1 = raw[i];
+            let w2 = raw[i + 1];
+            let w = w1 + w2;
+            data.offsets[taps] = if w > 0.0 {
+                (i as f32 * w1 + (i + 1) as f32 * w2) / w
+            } else {
+                i as f32
+            };
+            data.weights[taps] = w;
+            i += 2;
+        } else {
+            data.offsets[taps] = i as f32;
+            data.weights[taps] = raw[i];
+            i += 1;
+        }
+        taps += 1;
+    }
+    (data, taps as u32)
 }
 
 struct GpuSurfaces {
@@ -88,18 +144,22 @@ pub struct GpuBackdrop {
     glass: ID3D11PixelShader,
     blit_ui: ID3D11PixelShader,
     diff: ID3D11PixelShader,
+    blank_check: ID3D11PixelShader,
     constants: ID3D11Buffer,
+    sharp_kernel_cb: ID3D11Buffer,
+    soft_kernel_cb: ID3D11Buffer,
+    sharp_taps: u32,
+    soft_taps: u32,
     sampler: ID3D11SamplerState,
     blend: ID3D11BlendState,
     surfaces: Option<GpuSurfaces>,
     small_width: u32,
     small_height: u32,
-    sharp_sigma: f32,
-    soft_sigma: f32,
     duplication: Option<IDXGIOutputDuplication>,
     pub captured: bool,
     unproven: bool,
     retry_at: Option<Instant>,
+    suppressed_since_refresh: u32,
     pass_width: u32,
     pass_height: u32,
 }
@@ -142,8 +202,8 @@ impl GpuBackdrop {
                 a += 1;
             }
 
-            let output =
-                found_output.ok_or_else(|| "No unrotated graphics output for this monitor.".to_string())?;
+            let output = found_output
+                .ok_or_else(|| "No unrotated graphics output for this monitor.".to_string())?;
             let adapter = found_adapter.unwrap();
             let adapter_luid = adapter
                 .GetDesc1()
@@ -200,6 +260,10 @@ impl GpuBackdrop {
             device
                 .CreatePixelShader(PS_DIFF, None, Some(&mut diff))
                 .map_err(|e| format!("CreatePixelShader diff: {e}"))?;
+            let mut blank_check = None;
+            device
+                .CreatePixelShader(PS_BLANK_CHECK, None, Some(&mut blank_check))
+                .map_err(|e| format!("CreatePixelShader blank_check: {e}"))?;
 
             let cb_desc = D3D11_BUFFER_DESC {
                 ByteWidth: std::mem::size_of::<ShaderData>() as u32,
@@ -211,6 +275,21 @@ impl GpuBackdrop {
             device
                 .CreateBuffer(&cb_desc, None, Some(&mut constants))
                 .map_err(|e| format!("CreateBuffer: {e}"))?;
+
+            let k_desc = D3D11_BUFFER_DESC {
+                ByteWidth: std::mem::size_of::<BlurKernelData>() as u32,
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                ..Default::default()
+            };
+            let mut sharp_kernel_cb = None;
+            device
+                .CreateBuffer(&k_desc, None, Some(&mut sharp_kernel_cb))
+                .map_err(|e| format!("CreateBuffer sharp_k: {e}"))?;
+            let mut soft_kernel_cb = None;
+            device
+                .CreateBuffer(&k_desc, None, Some(&mut soft_kernel_cb))
+                .map_err(|e| format!("CreateBuffer soft_k: {e}"))?;
 
             let samp_desc = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -245,7 +324,7 @@ impl GpuBackdrop {
             let small_width = (width / 4).max(1);
             let small_height = (height / 4).max(1);
 
-            Ok(Self {
+            let mut this = Self {
                 monitor,
                 width,
                 height,
@@ -260,21 +339,27 @@ impl GpuBackdrop {
                 glass: glass.unwrap(),
                 blit_ui: blit_ui.unwrap(),
                 diff: diff.unwrap(),
+                blank_check: blank_check.unwrap(),
                 constants: constants.unwrap(),
+                sharp_kernel_cb: sharp_kernel_cb.unwrap(),
+                soft_kernel_cb: soft_kernel_cb.unwrap(),
+                sharp_taps: 1,
+                soft_taps: 1,
                 sampler: sampler.unwrap(),
                 blend: blend.unwrap(),
                 surfaces: None,
                 small_width,
                 small_height,
-                sharp_sigma: (1.75 * blur_strength) as f32,
-                soft_sigma: (3.0 * blur_strength) as f32,
                 duplication: None,
                 captured: false,
                 unproven: true,
                 retry_at: None,
+                suppressed_since_refresh: 0,
                 pass_width: width,
                 pass_height: height,
-            })
+            };
+            this.set_blur_strength(blur_strength);
+            Ok(this)
         }
     }
 
@@ -284,7 +369,6 @@ impl GpuBackdrop {
             return Ok(());
         }
         unsafe {
-            // MipLevels = 1, SHADER_RESOURCE only (saves ~5 MB over a 3-level mipmapped RT).
             let screen = make_texture(
                 &self.device,
                 self.width,
@@ -402,23 +486,39 @@ impl GpuBackdrop {
         self.output.clone()
     }
 
+    /// Blits the cached UI texture (`ui_srv`, located at `crop_x, crop_y, crop_w, crop_h` in pixels).
     pub fn blit_ui(
         &mut self,
         target_view: &ID3D11RenderTargetView,
         ui_srv: &ID3D11ShaderResourceView,
+        crop_x: f32,
+        crop_y: f32,
+        crop_w: f32,
+        crop_h: f32,
         opacity: f32,
     ) {
-        let w = self.width;
-        let h = self.height;
-        self.prepare(&self.blit_ui.clone(), w, h);
+        self.prepare(&self.blit_ui.clone(), self.width, self.height);
         unsafe {
             self.context
                 .OMSetBlendState(&self.blend, None, u32::MAX);
+            let vp = D3D11_VIEWPORT {
+                TopLeftX: crop_x,
+                TopLeftY: crop_y,
+                Width: crop_w,
+                Height: crop_h,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            self.context.RSSetViewports(Some(&[vp]));
         }
         self.pass(
             ui_srv,
             target_view,
             ShaderData {
+                x: crop_x,
+                y: crop_y,
+                width: crop_w,
+                height: crop_h,
                 amount: opacity,
                 ..Default::default()
             },
@@ -430,8 +530,28 @@ impl GpuBackdrop {
     }
 
     pub fn set_blur_strength(&mut self, blur_strength: f64) {
-        self.sharp_sigma = (1.75 * blur_strength) as f32;
-        self.soft_sigma = (3.0 * blur_strength) as f32;
+        let (sharp_k, sharp_taps) = build_paired_gaussian((1.75 * blur_strength) as f32);
+        let (soft_k, soft_taps) = build_paired_gaussian((3.0 * blur_strength) as f32);
+        self.sharp_taps = sharp_taps;
+        self.soft_taps = soft_taps;
+        unsafe {
+            self.context.UpdateSubresource(
+                &self.sharp_kernel_cb,
+                0,
+                None,
+                &sharp_k as *const BlurKernelData as _,
+                0,
+                0,
+            );
+            self.context.UpdateSubresource(
+                &self.soft_kernel_cb,
+                0,
+                None,
+                &soft_k as *const BlurKernelData as _,
+                0,
+                0,
+            );
+        }
         if self.captured {
             self.soften();
         }
@@ -446,6 +566,7 @@ impl GpuBackdrop {
                 .map_err(|e| format!("DuplicateOutput: {e}"))?;
             self.duplication = Some(dup);
             self.unproven = true;
+            self.suppressed_since_refresh = 0;
             Ok(())
         }
     }
@@ -455,11 +576,9 @@ impl GpuBackdrop {
     }
 
     /// Takes the newest screen image if available. Never waits.
-    /// When `verify_changed` is true (e.g. right after our own swapchain presented),
-    /// checks via a tiny 32x18 GPU diff whether the captured desktop actually changed.
-    pub fn capture(&mut self, verify_changed: bool) -> Result<bool, String> {
+    pub fn capture(&mut self, verify_changed: bool) -> Result<CaptureOutcome, String> {
         if self.duplication.is_none() && !self.reconnect()? {
-            return Ok(false);
+            return Ok(CaptureOutcome::Unchanged);
         }
         let dup = self.duplication.as_ref().unwrap().clone();
         unsafe {
@@ -468,44 +587,115 @@ impl GpuBackdrop {
             let res = dup.AcquireNextFrame(0, &mut info, &mut resource);
             if let Err(e) = res {
                 if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
-                    return Ok(false);
+                    return Ok(CaptureOutcome::Unchanged);
                 }
                 if e.code() == DXGI_ERROR_ACCESS_LOST {
                     self.stop();
-                    return Ok(false);
+                    return Ok(CaptureOutcome::Unchanged);
                 }
                 return Err(format!("AcquireNextFrame: {e}"));
             }
-            let result = (|| -> Result<bool, String> {
+            let result = (|| -> Result<CaptureOutcome, String> {
                 if self.captured
                     && (info.LastPresentTime == 0
                         || (info.AccumulatedFrames == 0 && info.TotalMetadataBufferSize == 0))
                 {
-                    return Ok(false);
+                    return Ok(CaptureOutcome::Unchanged);
                 }
                 let Some(res_obj) = resource else {
-                    return Ok(false);
+                    return Ok(CaptureOutcome::Unchanged);
                 };
                 let texture: ID3D11Texture2D =
                     res_obj.cast().map_err(|e| format!("cast tex: {e}"))?;
-                if self.unproven && self.is_blank(&texture) {
-                    return Ok(false);
+
+                // Validate incoming desktop texture dimensions & format to avoid OOB copies/reads on mode change.
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                texture.GetDesc(&mut desc);
+                if desc.Width != self.width
+                    || desc.Height != self.height
+                    || desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+                {
+                    return Ok(CaptureOutcome::NeedsReconfigure);
                 }
-                if verify_changed && self.captured && !self.frame_changed(&texture) {
-                    return Ok(false);
+
+                if self.unproven {
+                    if self.is_blank_gpu(&texture) {
+                        return Ok(CaptureOutcome::Unchanged);
+                    }
+                    self.unproven = false;
                 }
-                self.unproven = false;
+
+                // Periodically accept a frame even if sparse diff missed a tiny cursor/icon change.
+                if verify_changed && self.captured && self.suppressed_since_refresh < 30 {
+                    if !self.frame_changed(&texture) {
+                        self.suppressed_since_refresh += 1;
+                        return Ok(CaptureOutcome::Unchanged);
+                    }
+                }
+                self.suppressed_since_refresh = 0;
+
                 let Some(ref s) = self.surfaces else {
-                    return Ok(false);
+                    return Ok(CaptureOutcome::Unchanged);
                 };
                 self.context
                     .CopySubresourceRegion(&s.screen, 0, 0, 0, 0, &texture, 0, None);
                 self.soften();
                 self.captured = true;
-                Ok(true)
+                Ok(CaptureOutcome::Fresh)
             })();
             let _ = dup.ReleaseFrame();
             result
+        }
+    }
+
+    /// Tiny 32x18 GPU reduction pass (2.3 KB readback instead of 14.1 MB full-screen staging copy).
+    fn is_blank_gpu(&mut self, picture: &ID3D11Texture2D) -> bool {
+        let (diff_rtv, diff_tex, diff_staging) = match &self.surfaces {
+            Some(s) => (
+                s.diff_rtv.clone(),
+                s.diff_tex.clone(),
+                s.diff_staging.clone(),
+            ),
+            None => return false,
+        };
+        unsafe {
+            let mut srv = None;
+            if self
+                .device
+                .CreateShaderResourceView(picture, None, Some(&mut srv))
+                .is_err()
+            {
+                return false;
+            }
+            let srv = srv.unwrap();
+            self.prepare(&self.blank_check.clone(), 32, 18);
+            self.pass(&srv, &diff_rtv, ShaderData::default());
+            self.context.PSSetShaderResources(0, Some(&[None]));
+            self.context.OMSetRenderTargets(None, None);
+
+            self.context.CopyResource(&diff_staging, &diff_tex);
+            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+            if self
+                .context
+                .Map(&diff_staging, 0, D3D11_MAP_READ, 0, Some(&mut map))
+                .is_err()
+            {
+                return false;
+            }
+            let mut blank = true;
+            let base = map.pData as *const u8;
+            let pitch = map.RowPitch as usize;
+            'outer: for y in 0..18usize {
+                let row = std::slice::from_raw_parts(base.add(y * pitch), 32 * 4);
+                for px in row.chunks_exact(4) {
+                    if px[0] != 0 {
+                        blank = false;
+                        break 'outer;
+                    }
+                }
+            }
+            self.context.Unmap(&diff_staging, 0);
+            blank
         }
     }
 
@@ -563,43 +753,40 @@ impl GpuBackdrop {
         }
     }
 
-    fn is_blank(&self, picture: &ID3D11Texture2D) -> bool {
+    /// Reads back the last captured desktop image from GPU (used for clean still-mode fallback).
+    pub fn readback_screen(&self) -> Option<Vec<u8>> {
+        if !self.captured {
+            return None;
+        }
+        let s = self.surfaces.as_ref()?;
         unsafe {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
-            picture.GetDesc(&mut desc);
+            s.screen.GetDesc(&mut desc);
+            desc.MipLevels = 1;
             desc.BindFlags = 0;
             desc.MiscFlags = 0;
             desc.Usage = D3D11_USAGE_STAGING;
             desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
             let mut staging = None;
-            if self.device.CreateTexture2D(&desc, None, Some(&mut staging)).is_err() {
-                return false;
-            }
-            let staging = staging.unwrap();
-            self.context.CopyResource(&staging, picture);
+            self.device
+                .CreateTexture2D(&desc, None, Some(&mut staging))
+                .ok()?;
+            let staging = staging?;
+            self.context
+                .CopySubresourceRegion(&staging, 0, 0, 0, 0, &s.screen, 0, None);
             let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-            if self
-                .context
+            self.context
                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map))
-                .is_err()
-            {
-                return false;
-            }
-            let mut blank = true;
-            let base = map.pData as *const u8;
-            let pitch = map.RowPitch as usize;
-            'outer: for y in (0..self.height as usize).step_by(8) {
-                for x in (0..self.width as usize).step_by(8) {
-                    let p = base.add(y * pitch + x * 4);
-                    let px = u32::from_le_bytes([*p, *p.add(1), *p.add(2), *p.add(3)]);
-                    if (px & 0x00FF_FFFF) != 0 {
-                        blank = false;
-                        break 'outer;
-                    }
-                }
+                .ok()?;
+            let mut out = vec![0u8; (self.width * self.height * 4) as usize];
+            let src = map.pData as *const u8;
+            let row = (self.width * 4) as usize;
+            for y in 0..self.height as usize {
+                let sl = std::slice::from_raw_parts(src.add(y * map.RowPitch as usize), row);
+                out[y * row..(y + 1) * row].copy_from_slice(sl);
             }
             self.context.Unmap(&staging, 0);
-            blank
+            Some(out)
         }
     }
 
@@ -617,9 +804,7 @@ impl GpuBackdrop {
                     self.unproven = true;
                     Ok(true)
                 }
-                Err(e)
-                    if e.code() == E_ACCESSDENIED || e.code() == DXGI_ERROR_ACCESS_LOST =>
-                {
+                Err(e) if e.code() == E_ACCESSDENIED || e.code() == DXGI_ERROR_ACCESS_LOST => {
                     Ok(false)
                 }
                 Err(e) => Err(format!("DuplicateOutput reconnect: {e}")),
@@ -627,7 +812,6 @@ impl GpuBackdrop {
         }
     }
 
-    // Quarter size via 4-tap box downsample, then two Gaussian blurs: sharp for glass, soft for background.
     fn soften(&mut self) {
         let Some(ref s) = self.surfaces else {
             return;
@@ -651,13 +835,18 @@ impl GpuBackdrop {
                 ..Default::default()
             },
         );
+
         self.prepare(&self.blur.clone(), sw, sh);
+        unsafe {
+            self.context
+                .PSSetConstantBuffers(1, Some(&[Some(self.sharp_kernel_cb.clone())]));
+        }
         self.pass(
             &sv0,
             &st2,
             ShaderData {
                 a: 1.0 / sw as f32,
-                c: self.sharp_sigma,
+                c: self.sharp_taps as f32,
                 ..Default::default()
             },
         );
@@ -666,16 +855,20 @@ impl GpuBackdrop {
             &st0,
             ShaderData {
                 b: 1.0 / sh as f32,
-                c: self.sharp_sigma,
+                c: self.sharp_taps as f32,
                 ..Default::default()
             },
         );
+        unsafe {
+            self.context
+                .PSSetConstantBuffers(1, Some(&[Some(self.soft_kernel_cb.clone())]));
+        }
         self.pass(
             &sv0,
             &st2,
             ShaderData {
                 a: 1.0 / sw as f32,
-                c: self.soft_sigma,
+                c: self.soft_taps as f32,
                 ..Default::default()
             },
         );
@@ -684,7 +877,7 @@ impl GpuBackdrop {
             &st1,
             ShaderData {
                 b: 1.0 / sh as f32,
-                c: self.soft_sigma,
+                c: self.soft_taps as f32,
                 ..Default::default()
             },
         );
@@ -742,10 +935,8 @@ impl GpuBackdrop {
     }
 
     /// Uploads a BGRA CPU screenshot into `screen` and softens it so frame 0 is ready immediately.
-    pub fn show(&mut self, bgra: &[u8], stride: u32) {
-        if self.ensure_surfaces().is_err() {
-            return;
-        }
+    pub fn show(&mut self, bgra: &[u8], stride: u32) -> Result<(), String> {
+        self.ensure_surfaces()?;
         if let Some(ref s) = self.surfaces {
             unsafe {
                 self.context
@@ -754,15 +945,17 @@ impl GpuBackdrop {
         }
         self.soften();
         self.captured = true;
+        Ok(())
     }
 
-    /// Composes the blurred background + all liquid-glass shapes directly onto `target_view`.
+    /// Composes the blurred background + optional dim tint + all liquid-glass shapes onto `target_view`.
     pub fn compose_to(
         &mut self,
         target_view: &ID3D11RenderTargetView,
         shapes: &[GlassShape],
         density: f32,
         amount: f32,
+        dim_alpha: f32,
     ) {
         if !self.captured {
             return;
@@ -785,6 +978,7 @@ impl GpuBackdrop {
             &sv1,
             target_view,
             ShaderData {
+                d: dim_alpha,
                 amount,
                 ..Default::default()
             },
@@ -795,12 +989,12 @@ impl GpuBackdrop {
             self.context
                 .OMSetBlendState(&self.blend, None, u32::MAX);
         }
-        for s in shapes {
+        for shape in shapes {
             let vp = D3D11_VIEWPORT {
-                TopLeftX: s.x - 1.0,
-                TopLeftY: s.y - 1.0,
-                Width: s.width + 2.0,
-                Height: s.height + 2.0,
+                TopLeftX: shape.x - 1.0,
+                TopLeftY: shape.y - 1.0,
+                Width: shape.width + 2.0,
+                Height: shape.height + 2.0,
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             };
@@ -811,12 +1005,12 @@ impl GpuBackdrop {
                 &sv0,
                 target_view,
                 ShaderData {
-                    x: s.x,
-                    y: s.y,
-                    width: s.width,
-                    height: s.height,
-                    a: s.radius,
-                    b: s.bevel,
+                    x: shape.x,
+                    y: shape.y,
+                    width: shape.width,
+                    height: shape.height,
+                    a: shape.radius,
+                    b: shape.bevel,
                     c: density,
                     amount,
                     ..Default::default()
@@ -836,7 +1030,7 @@ impl GpuBackdrop {
         shapes: &[GlassShape],
         density: f32,
     ) -> Result<Vec<u8>, String> {
-        self.show(wallpaper_bgra, self.width * 4);
+        self.show(wallpaper_bgra, self.width * 4)?;
         unsafe {
             let target = make_texture(
                 &self.device,
@@ -851,7 +1045,7 @@ impl GpuBackdrop {
                 .CreateRenderTargetView(&target, None, Some(&mut rtv))
                 .map_err(|e| format!("CreateRTV preview: {e}"))?;
             let rtv = rtv.unwrap();
-            self.compose_to(&rtv, shapes, density, 1.0);
+            self.compose_to(&rtv, shapes, density, 1.0, 0.0);
 
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             target.GetDesc(&mut desc);
@@ -953,10 +1147,7 @@ fn make_texture(
         MipLevels: mips,
         ArraySize: 1,
         Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Usage: D3D11_USAGE_DEFAULT,
         BindFlags: bind,
         CPUAccessFlags: 0,

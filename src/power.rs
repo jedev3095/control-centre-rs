@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
 use windows::core::{GUID, PCSTR, PCWSTR};
 use windows::Win32::Devices::Display::{
@@ -10,7 +11,9 @@ use windows::Win32::Foundation::{LocalFree, HLOCAL, POINT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows::Win32::System::Power::{
     GetSystemPowerStatus, PowerGetActiveScheme, PowerReadACValueIndex, SYSTEM_POWER_STATUS,
 };
@@ -84,36 +87,42 @@ impl Power {
     }
 
     pub fn mode() -> Option<GUID> {
-        type FnGet = unsafe extern "system" fn(*mut GUID) -> u32;
-        unsafe {
-            let dll: Vec<u16> = "powrprof.dll\0".encode_utf16().collect();
-            let module = LoadLibraryW(PCWSTR(dll.as_ptr())).ok()?;
-            let proc = GetProcAddress(module, PCSTR(b"PowerGetEffectiveOverlayScheme\0".as_ptr()))?;
-            let f: FnGet = std::mem::transmute(proc);
-            let mut mode = GUID::zeroed();
-            if f(&mut mode) == 0 {
-                Some(mode)
-            } else {
-                None
-            }
+        let f = powrprof_procs().0?;
+        let mut mode = GUID::zeroed();
+        if unsafe { f(&mut mode) } == 0 {
+            Some(mode)
+        } else {
+            None
         }
     }
 
     pub fn set_mode(mode: GUID) {
-        type FnSet = unsafe extern "system" fn(GUID) -> u32;
-        unsafe {
-            let dll: Vec<u16> = "powrprof.dll\0".encode_utf16().collect();
-            let Ok(module) = LoadLibraryW(PCWSTR(dll.as_ptr())) else {
-                return;
-            };
-            let Some(proc) = GetProcAddress(module, PCSTR(b"PowerSetActiveOverlayScheme\0".as_ptr()))
-            else {
-                return;
-            };
-            let f: FnSet = std::mem::transmute(proc);
-            let _ = f(mode);
+        if let Some(f) = powrprof_procs().1 {
+            unsafe {
+                let _ = f(mode);
+            }
         }
     }
+}
+
+type FnGetOverlay = unsafe extern "system" fn(*mut GUID) -> u32;
+type FnSetOverlay = unsafe extern "system" fn(GUID) -> u32;
+
+static POWRPROF_PROCS: OnceLock<(Option<FnGetOverlay>, Option<FnSetOverlay>)> = OnceLock::new();
+
+fn powrprof_procs() -> &'static (Option<FnGetOverlay>, Option<FnSetOverlay>) {
+    POWRPROF_PROCS.get_or_init(|| unsafe {
+        let dll: Vec<u16> = "powrprof.dll\0".encode_utf16().collect();
+        let Ok(module) = LoadLibraryExW(PCWSTR(dll.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+        else {
+            return (None, None);
+        };
+        let get = GetProcAddress(module, PCSTR(b"PowerGetEffectiveOverlayScheme\0".as_ptr()))
+            .map(|p| std::mem::transmute::<_, FnGetOverlay>(p));
+        let set = GetProcAddress(module, PCSTR(b"PowerSetActiveOverlayScheme\0".as_ptr()))
+            .map(|p| std::mem::transmute::<_, FnSetOverlay>(p));
+        (get, set)
+    })
 }
 
 // ---- HDR per monitor -------------------------------------------------------

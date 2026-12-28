@@ -1,9 +1,10 @@
 use crate::config::Config;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::rc::Rc;
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
@@ -31,11 +32,12 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface};
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
-    WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+    WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-use windows::Win32::UI::Shell::ExtractAssociatedIconW;
+use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
 use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
 
 static INTER_REGULAR: &[u8] = include_bytes!("../fonts/Inter-Regular.ttf");
@@ -53,6 +55,9 @@ fn to_wide(s: &str) -> Vec<u16> {
 pub fn parse_color(hex: Option<&str>, fallback: &str) -> D2D1_COLOR_F {
     fn try_hex(s: &str) -> Option<D2D1_COLOR_F> {
         let s = s.trim().strip_prefix('#')?;
+        if !s.is_ascii() {
+            return None;
+        }
         match s.len() {
             6 => {
                 let r = u8::from_str_radix(&s[0..2], 16).ok()?;
@@ -117,116 +122,152 @@ pub mod ui_const {
 
 pub struct FontResources {
     pub dwrite: IDWriteFactory5,
-    pub collection: Option<IDWriteFontCollection>,
+    pub text_collection: Option<IDWriteFontCollection>,
+    pub display_collection: Option<IDWriteFontCollection>,
     pub text_family: String,
     pub display_family: String,
     pub icon_face: Option<IDWriteFontFace>,
     pub icon_set: HashSet<u32>,
     pub icon_all: Vec<String>,
-    format_cache: std::cell::RefCell<HashMap<(bool, u32, i32, i32, i32, bool, bool), IDWriteTextFormat>>,
-    _mem_loader: Option<IDWriteInMemoryFontFileLoader>,
+    format_cache: RefCell<HashMap<(bool, u32, i32, i32, i32, bool, bool), IDWriteTextFormat>>,
+    mem_loader: Option<IDWriteInMemoryFontFileLoader>,
+}
+
+impl Drop for FontResources {
+    fn drop(&mut self) {
+        // Drop font collections and cached text formats before unregistering loader.
+        self.format_cache.borrow_mut().clear();
+        self.text_collection = None;
+        self.display_collection = None;
+        if let Some(loader) = self.mem_loader.take() {
+            unsafe {
+                let _ = self.dwrite.UnregisterFontFileLoader(&loader);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static SHARED_FONTS: RefCell<Option<Rc<FontResources>>> = const { RefCell::new(None) };
 }
 
 impl FontResources {
+    pub fn shared() -> Result<Rc<FontResources>, String> {
+        SHARED_FONTS.with(|slot| {
+            if let Some(ref rc) = *slot.borrow() {
+                return Ok(rc.clone());
+            }
+            let created = Rc::new(Self::new()?);
+            *slot.borrow_mut() = Some(created.clone());
+            Ok(created)
+        })
+    }
+
     pub fn new() -> Result<Self, String> {
         unsafe {
             let dwrite: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
                 .map_err(|e| format!("DWriteCreateFactory: {e}"))?;
 
-            let mut mem_loader: Option<IDWriteInMemoryFontFileLoader> = None;
-            let mut collection: Option<IDWriteFontCollection> = None;
+            let mut sys_coll: Option<IDWriteFontCollection> = None;
+            let _ = IDWriteFactory::GetSystemFontCollection(&dwrite, &mut sys_coll, false);
 
             let own_fonts = Config::folder().join("fonts");
-            let has_sf_text = own_fonts.join("SF-Pro-Text-Regular.otf").exists();
-            let has_sf_display = own_fonts.join("SF-Pro-Display-Regular.otf").exists();
+            let has_own_sf_text = own_fonts.join("SF-Pro-Text-Regular.otf").exists();
+            let has_own_sf_display = own_fonts.join("SF-Pro-Display-Regular.otf").exists();
 
-            let mut text_family = "Inter".to_string();
-            let mut display_family = "Inter Display".to_string();
+            let has_sys_sf_text = !has_own_sf_text
+                && sys_coll.as_ref().is_some_and(|sc| {
+                    let mut idx = 0u32;
+                    let mut exists = false.into();
+                    let sf = to_wide("SF Pro Text");
+                    sc.FindFamilyName(PCWSTR(sf.as_ptr()), &mut idx, &mut exists).is_ok()
+                        && exists.as_bool()
+                });
+            let has_sys_sf_display = !has_own_sf_display
+                && sys_coll.as_ref().is_some_and(|sc| {
+                    let mut idx = 0u32;
+                    let mut exists = false.into();
+                    let sf = to_wide("SF Pro Display");
+                    sc.FindFamilyName(PCWSTR(sf.as_ptr()), &mut idx, &mut exists).is_ok()
+                        && exists.as_bool()
+                });
 
-            if let Ok(builder) = dwrite.CreateFontSetBuilder() {
-                if has_sf_text || has_sf_display {
-                    if let Ok(entries) = std::fs::read_dir(&own_fonts) {
-                        for entry in entries.flatten() {
-                            let path = entry.path();
-                            let ext = path
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .unwrap_or("")
-                                .to_lowercase();
-                            if ext == "otf" || ext == "ttf" {
-                                let w = to_wide(&path.to_string_lossy());
-                                if let Ok(ff) = dwrite.CreateFontFileReference(PCWSTR(w.as_ptr()), None) {
-                                    let _ = builder.AddFontFile(&ff);
+            let mut mem_loader: Option<IDWriteInMemoryFontFileLoader> = None;
+            let mut custom_coll: Option<IDWriteFontCollection> = None;
+
+            let need_inter = !(has_own_sf_text || has_sys_sf_text)
+                || !(has_own_sf_display || has_sys_sf_display);
+
+            if has_own_sf_text || has_own_sf_display || need_inter {
+                if let Ok(builder) = dwrite.CreateFontSetBuilder() {
+                    if has_own_sf_text || has_own_sf_display {
+                        if let Ok(entries) = std::fs::read_dir(&own_fonts) {
+                            for entry in entries.flatten() {
+                                let path = entry.path();
+                                let ext = path
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .unwrap_or("")
+                                    .to_lowercase();
+                                if ext == "otf" || ext == "ttf" {
+                                    let w = to_wide(&path.to_string_lossy());
+                                    if let Ok(ff) =
+                                        dwrite.CreateFontFileReference(PCWSTR(w.as_ptr()), None)
+                                    {
+                                        let _ = builder.AddFontFile(&ff);
+                                    }
                                 }
                             }
                         }
                     }
-                    if has_sf_text {
-                        text_family = "SF Pro Text".to_string();
-                    }
-                    if has_sf_display {
-                        display_family = "SF Pro Display".to_string();
-                    }
-                }
 
-                // Only register embedded Inter fonts when SF Pro isn't already provided.
-                if !has_sf_text || !has_sf_display {
-                    if let Ok(loader) = dwrite.CreateInMemoryFontFileLoader() {
-                        let _ = dwrite.RegisterFontFileLoader(&loader);
-                        for bytes in [
-                            INTER_REGULAR,
-                            INTER_MEDIUM,
-                            INTER_SEMIBOLD,
-                            INTER_BOLD,
-                            INTER_DISPLAY_REGULAR,
-                            INTER_DISPLAY_MEDIUM,
-                        ] {
-                            if let Ok(ff) = loader.CreateInMemoryFontFileReference(
-                                &dwrite,
-                                bytes.as_ptr() as _,
-                                bytes.len() as u32,
-                                None,
-                            ) {
-                                let _ = builder.AddFontFile(&ff);
+                    if need_inter {
+                        if let Ok(loader) = dwrite.CreateInMemoryFontFileLoader() {
+                            let _ = dwrite.RegisterFontFileLoader(&loader);
+                            for bytes in [
+                                INTER_REGULAR,
+                                INTER_MEDIUM,
+                                INTER_SEMIBOLD,
+                                INTER_BOLD,
+                                INTER_DISPLAY_REGULAR,
+                                INTER_DISPLAY_MEDIUM,
+                            ] {
+                                if let Ok(ff) = loader.CreateInMemoryFontFileReference(
+                                    &dwrite,
+                                    bytes.as_ptr() as _,
+                                    bytes.len() as u32,
+                                    None,
+                                ) {
+                                    let _ = builder.AddFontFile(&ff);
+                                }
                             }
+                            mem_loader = Some(loader);
                         }
-                        mem_loader = Some(loader);
                     }
-                }
 
-                if let Ok(font_set) = builder.CreateFontSet() {
-                    if let Ok(coll1) = dwrite.CreateFontCollectionFromFontSet(&font_set) {
-                        collection = coll1.cast::<IDWriteFontCollection>().ok();
+                    if let Ok(font_set) = builder.CreateFontSet() {
+                        if let Ok(coll1) = dwrite.CreateFontCollectionFromFontSet(&font_set) {
+                            custom_coll = coll1.cast::<IDWriteFontCollection>().ok();
+                        }
                     }
                 }
             }
 
-            // If SF Pro is installed on the system, check system collection too.
-            let mut sys_coll: Option<IDWriteFontCollection> = None;
-            let _ = IDWriteFactory::GetSystemFontCollection(&dwrite, &mut sys_coll, false);
-            if let Some(ref sc) = sys_coll {
-                if !has_sf_text {
-                    let mut idx = 0u32;
-                    let mut exists = false.into();
-                    let sf = to_wide("SF Pro Text");
-                    if sc.FindFamilyName(PCWSTR(sf.as_ptr()), &mut idx, &mut exists).is_ok()
-                        && exists.as_bool()
-                    {
-                        text_family = "SF Pro Text".to_string();
-                        collection = None; // Use system collection if SF Pro is installed system-wide
-                    }
-                }
-                if !has_sf_display {
-                    let mut idx = 0u32;
-                    let mut exists = false.into();
-                    let sf = to_wide("SF Pro Display");
-                    if sc.FindFamilyName(PCWSTR(sf.as_ptr()), &mut idx, &mut exists).is_ok()
-                        && exists.as_bool()
-                    {
-                        display_family = "SF Pro Display".to_string();
-                    }
-                }
-            }
+            let (text_family, text_collection) = if has_own_sf_text {
+                ("SF Pro Text".to_string(), custom_coll.clone())
+            } else if has_sys_sf_text {
+                ("SF Pro Text".to_string(), None)
+            } else {
+                ("Inter".to_string(), custom_coll.clone())
+            };
+
+            let (display_family, display_collection) = if has_own_sf_display {
+                ("SF Pro Display".to_string(), custom_coll.clone())
+            } else if has_sys_sf_display {
+                ("SF Pro Display".to_string(), None)
+            } else {
+                ("Inter Display".to_string(), custom_coll)
+            };
 
             // Locate Segoe Fluent Icons or fallback Segoe MDL2 Assets for icon outline rendering.
             let mut icon_face: Option<IDWriteFontFace> = None;
@@ -276,14 +317,15 @@ impl FontResources {
 
             Ok(Self {
                 dwrite,
-                collection,
+                text_collection,
+                display_collection,
                 text_family,
                 display_family,
                 icon_face,
                 icon_set,
                 icon_all,
-                format_cache: std::cell::RefCell::new(HashMap::new()),
-                _mem_loader: mem_loader,
+                format_cache: RefCell::new(HashMap::new()),
+                mem_loader,
             })
         }
     }
@@ -319,10 +361,10 @@ impl FontResources {
         if let Some(cached) = self.format_cache.borrow().get(&key) {
             return Some(cached.clone());
         }
-        let fam = if display {
-            &self.display_family
+        let (fam, coll) = if display {
+            (&self.display_family, self.display_collection.as_ref())
         } else {
-            &self.text_family
+            (&self.text_family, self.text_collection.as_ref())
         };
         let fam_w = to_wide(fam);
         let locale = to_wide("en-us");
@@ -331,7 +373,7 @@ impl FontResources {
                 .dwrite
                 .CreateTextFormat(
                     PCWSTR(fam_w.as_ptr()),
-                    self.collection.as_ref(),
+                    coll,
                     weight,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
@@ -379,9 +421,10 @@ impl FontResources {
 
 pub struct D2dRenderer {
     pub factory: ID2D1Factory1,
-    pub _d2d_device: ID2D1Device,
+    pub d2d_device: ID2D1Device,
+    pub owner_device_id: usize,
     pub dc: ID2D1DeviceContext,
-    pub fonts: FontResources,
+    pub fonts: Rc<FontResources>,
     pub round_stroke: ID2D1StrokeStyle,
     pub wic: IWICImagingFactory,
     solid_brush: Option<ID2D1SolidColorBrush>,
@@ -389,6 +432,13 @@ pub struct D2dRenderer {
 }
 
 impl D2dRenderer {
+    pub fn device_identity(d3d_device: &ID3D11Device) -> usize {
+        d3d_device
+            .cast::<windows::core::IUnknown>()
+            .map(|u| u.as_raw() as usize)
+            .unwrap_or(d3d_device.as_raw() as usize)
+    }
+
     pub fn new(d3d_device: &ID3D11Device) -> Result<Self, String> {
         unsafe {
             let factory: ID2D1Factory1 =
@@ -417,14 +467,15 @@ impl D2dRenderer {
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
                     .map_err(|e| format!("WICImagingFactory: {e}"))?;
 
-            let fonts = FontResources::new()?;
+            let fonts = FontResources::shared()?;
             let solid_brush = dc
                 .CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)
                 .ok();
 
             Ok(Self {
                 factory,
-                _d2d_device: d2d_device,
+                d2d_device,
+                owner_device_id: Self::device_identity(d3d_device),
                 dc,
                 fonts,
                 round_stroke,
@@ -432,6 +483,13 @@ impl D2dRenderer {
                 solid_brush,
                 glyph_cache: HashMap::new(),
             })
+        }
+    }
+
+    pub fn clear_caches(&mut self) {
+        self.glyph_cache.clear();
+        unsafe {
+            self.d2d_device.ClearResources(0);
         }
     }
 
@@ -739,10 +797,32 @@ impl D2dRenderer {
                 .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
                 .ok()?;
             let frame = decoder.GetFrame(0).ok()?;
+            let (mut w, mut h) = (0u32, 0u32);
+            frame.GetSize(&mut w, &mut h).ok()?;
+            if w == 0 || h == 0 {
+                return None;
+            }
+
+            // Downscale large cover art to max 128 px on the long edge (matching C# DecodePixelWidth = 128).
+            let src: IWICBitmapSource = if w > 128 || h > 128 {
+                let scale = 128.0 / w.max(h) as f64;
+                let nw = ((w as f64 * scale).round() as u32).max(1);
+                let nh = ((h as f64 * scale).round() as u32).max(1);
+                let scaler = self.wic.CreateBitmapScaler().ok()?;
+                scaler
+                    .Initialize(&frame, nw, nh, WICBitmapInterpolationModeFant)
+                    .ok()?;
+                w = nw;
+                h = nh;
+                scaler.into()
+            } else {
+                frame.into()
+            };
+
             let converter = self.wic.CreateFormatConverter().ok()?;
             converter
                 .Initialize(
-                    &frame,
+                    &src,
                     &GUID_WICPixelFormat32bppPBGRA,
                     WICBitmapDitherTypeNone,
                     None,
@@ -750,11 +830,6 @@ impl D2dRenderer {
                     WICBitmapPaletteTypeCustom,
                 )
                 .ok()?;
-            let (mut w, mut h) = (0u32, 0u32);
-            converter.GetSize(&mut w, &mut h).ok()?;
-            if w == 0 || h == 0 {
-                return None;
-            }
             let mut pixels = vec![0u8; (w * h * 4) as usize];
             converter.CopyPixels(std::ptr::null(), w * 4, &mut pixels).ok()?;
             self.create_bitmap_bgra(w, h, &pixels)
@@ -763,19 +838,19 @@ impl D2dRenderer {
 
     pub fn extract_app_icon(&self, path: &str) -> Option<ID2D1Bitmap> {
         unsafe {
-            let mut buf = [0u16; 128];
-            let wide: Vec<u16> = path.encode_utf16().collect();
-            let n = wide.len().min(127);
-            buf[..n].copy_from_slice(&wide[..n]);
-            let mut idx = 0u16;
-            let hicon = ExtractAssociatedIconW(
-                windows::Win32::Foundation::HINSTANCE::default(),
-                &mut buf,
-                &mut idx,
+            let wide = to_wide(path);
+            let mut shfi = SHFILEINFOW::default();
+            let ok = SHGetFileInfoW(
+                PCWSTR(wide.as_ptr()),
+                Default::default(),
+                Some(&mut shfi),
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | SHGFI_LARGEICON,
             );
-            if hicon.is_invalid() {
+            if ok == 0 || shfi.hIcon.is_invalid() {
                 return None;
             }
+            let hicon = shfi.hIcon;
             let bmp = (|| -> Option<ID2D1Bitmap> {
                 let wic_bmp = self.wic.CreateBitmapFromHICON(hicon).ok()?;
                 let converter = self.wic.CreateFormatConverter().ok()?;
@@ -859,12 +934,8 @@ pub const W_MEDIUM: DWRITE_FONT_WEIGHT = DWRITE_FONT_WEIGHT_MEDIUM;
 pub const W_SEMIBOLD: DWRITE_FONT_WEIGHT = DWRITE_FONT_WEIGHT_SEMI_BOLD;
 pub const W_BOLD: DWRITE_FONT_WEIGHT = DWRITE_FONT_WEIGHT_BOLD;
 
-static GLOBAL_ICON_SET: OnceLock<(HashSet<u32>, Vec<String>)> = OnceLock::new();
-
-pub fn global_icons() -> &'static (HashSet<u32>, Vec<String>) {
-    GLOBAL_ICON_SET.get_or_init(|| {
-        FontResources::new()
-            .map(|f| (f.icon_set, f.icon_all))
-            .unwrap_or_default()
-    })
+pub fn shared_icons() -> (HashSet<u32>, Vec<String>) {
+    FontResources::shared()
+        .map(|f| (f.icon_set.clone(), f.icon_all.clone()))
+        .unwrap_or_default()
 }

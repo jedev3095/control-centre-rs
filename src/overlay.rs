@@ -6,7 +6,7 @@ use crate::d2d::{
     W_NORMAL, W_SEMIBOLD,
 };
 use crate::glass::Snapshot;
-use crate::gpu::{GlassShape, GpuBackdrop};
+use crate::gpu::{CaptureOutcome, GlassShape, GpuBackdrop};
 use crate::power::{Hdr, Power};
 use crate::sheets::{
     make_import_confirm_details, ActiveSheet, BluetoothSheetState, ConfirmAction, SheetClickAction,
@@ -17,17 +17,22 @@ use crate::system_controls::{
     Brightness, Media, MediaSnapshot, RadioSnapshot, Radios, Shell, Stats, SystemToggles,
 };
 use crate::ui_widgets::{open_file_dialog, save_file_dialog, ScalarAnim};
-use chrono::{Datelike, Local, NaiveDate};
+use chrono::{Datelike, Local, NaiveDate, Timelike};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::core::{Interface, PCWSTR};
 use windows::Devices::Radios::RadioKind;
 use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Foundation::{HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, D2DERR_RECREATE_TARGET, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT,
+    WPARAM,
+};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, ID2D1Bitmap1, D2D1_ELLIPSE};
 use windows::Win32::Graphics::Direct3D::{
@@ -50,15 +55,16 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIFactory2, IDXGIOutput1, IDXGISurface, IDXGISwapChain1, DXGI_SCALING_STRETCH,
+    IDXGIDevice, IDXGIFactory2, IDXGIOutput1, IDXGISurface, IDXGISwapChain1,
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_SCALING_STRETCH,
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_DISCARD, DXGI_SWAP_EFFECT_FLIP_DISCARD,
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-    EnumDisplaySettingsW, GetDC, GetDIBits, GetMonitorInfoW, MonitorFromPoint, ReleaseDC,
-    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DEVMODEW, DIB_RGB_COLORS,
-    ENUM_CURRENT_SETTINGS, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST, SRCCOPY,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplaySettingsW,
+    GetDC, GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SelectObject, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DEVMODEW, DIB_RGB_COLORS, ENUM_CURRENT_SETTINGS, MONITORINFO,
+    MONITORINFOEXW, MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
 use windows::Win32::System::Memory::SetProcessWorkingSetSizeEx;
 use windows::Win32::System::Threading::{
@@ -67,31 +73,42 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_ESCAPE, VK_SHIFT, VK_TAB,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetCursorPos, GetWindowLongPtrW, KillTimer, LoadCursorW,
-    PostMessageW, RegisterClassW, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
-    HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEALL, SWP_NOACTIVATE, SW_HIDE, SW_SHOW,
-    SW_SHOWNOACTIVATE, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_ACTIVATE, WM_APP,
-    WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, KillTimer,
+    LoadCursorW, PostMessageW, RegisterClassW, SetForegroundWindow, SetTimer,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW,
+    GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEALL, SWP_NOACTIVATE, SW_HIDE,
+    SW_SHOW, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_ACTIVATE,
+    WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 pub const WM_APP_BG: u32 = WM_APP + 10;
 const WM_APP_VSYNC: u32 = WM_APP + 11;
+const WM_APP_DIALOG: u32 = WM_APP + 12;
 const TIMER_TICK: usize = 2;
+const TIMER_CARET: usize = 3;
+const TIMER_IDLE_TRIM: usize = 4;
 
 const STRIPS_PER_ROW: usize = 9;
 
 pub enum BgEvent {
-    Radios(RadioSnapshot),
-    Media(MediaSnapshot),
-    Brightness { monitor: (i32, i32), value: Option<f64> },
+    Radios { epoch: u64, snap: RadioSnapshot },
+    Media { epoch: u64, snap: MediaSnapshot },
+    Brightness { epoch: u64, monitor: (i32, i32), value: Option<f64> },
     StepBrightness { monitor: (i32, i32), value: Option<f64> },
-    BluetoothList { has_bt: bool, bt_on: bool, devices: Vec<BluetoothItem> },
-    BluetoothSetResult { container: windows::core::GUID, ok: bool },
+    BluetoothList { epoch: u64, has_bt: bool, bt_on: bool, devices: Vec<BluetoothItem> },
+    BluetoothSetResult { epoch: u64, container: windows::core::GUID, ok: bool },
+}
+
+#[derive(Clone, Copy)]
+enum PendingDialog {
+    ImportLayout,
+    ExportLayout,
+    EditorBrowse,
 }
 
 #[derive(Clone)]
@@ -125,6 +142,46 @@ enum HitAction {
     Background,
 }
 
+impl HitAction {
+    fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::TileButton(a), Self::TileButton(b)) => a == b,
+            (Self::ConnectivityAirplane, Self::ConnectivityAirplane)
+            | (Self::ConnectivityWifi, Self::ConnectivityWifi)
+            | (Self::ConnectivityBluetooth, Self::ConnectivityBluetooth)
+            | (Self::ConnectivityBluetoothMore, Self::ConnectivityBluetoothMore)
+            | (Self::ConnectivityNetwork, Self::ConnectivityNetwork)
+            | (Self::ToolbarAdd, Self::ToolbarAdd)
+            | (Self::ToolbarSmaller, Self::ToolbarSmaller)
+            | (Self::ToolbarBigger, Self::ToolbarBigger)
+            | (Self::ToolbarImport, Self::ToolbarImport)
+            | (Self::ToolbarExport, Self::ToolbarExport)
+            | (Self::ToolbarDone, Self::ToolbarDone)
+            | (Self::MixerRouteBack, Self::MixerRouteBack)
+            | (Self::MixerDone, Self::MixerDone)
+            | (Self::Background, Self::Background) => true,
+            (Self::MediaKey(a), Self::MediaKey(b)) => a == b,
+            (Self::PowerMode(a), Self::PowerMode(b)) => a == b,
+            (
+                Self::Slider { tile_idx: a, is_brightness: ab, .. },
+                Self::Slider { tile_idx: b, is_brightness: bb, .. },
+            ) => a == b && ab == bb,
+            (Self::EditRemove(a), Self::EditRemove(b)) => a == b,
+            (Self::EditOptions(a), Self::EditOptions(b)) => a == b,
+            (Self::EditResize(a), Self::EditResize(b)) => a == b,
+            (Self::EditDrag(a), Self::EditDrag(b)) => a == b,
+            (Self::MixerOutputChip(a, _), Self::MixerOutputChip(b, _)) => a == b,
+            (Self::MixerSlider { strip_idx: a, .. }, Self::MixerSlider { strip_idx: b, .. }) => {
+                a == b
+            }
+            (Self::MixerMute(a), Self::MixerMute(b)) => a == b,
+            (Self::MixerRouteOpen(a), Self::MixerRouteOpen(b)) => a == b,
+            (Self::MixerRoutePick(a), Self::MixerRoutePick(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
 struct HitItem {
     rect: D2D_RECT_F,
     action: HitAction,
@@ -149,12 +206,17 @@ struct MixerStripData {
 
 pub struct Overlay {
     pub hwnd: HWND,
-    pub config: Config,
-    pub visible: bool,
-    pub editing: bool,
-    pub monitor_point: (i32, i32),
-    pub skip_unchanged: bool,
-    pub live_frames: usize,
+    inner: Box<RefCell<OverlayInner>>,
+}
+
+struct OverlayInner {
+    hwnd: HWND,
+    config: Config,
+    visible: bool,
+    editing: bool,
+    monitor_point: (i32, i32),
+    skip_unchanged: bool,
+    live_frames: usize,
 
     // Monitor & DPI geometry
     bounds: RECT,
@@ -199,6 +261,8 @@ pub struct Overlay {
     drawn_amount: f32,
     dirty: bool,
     presented_last_frame: bool,
+    caret_timer_active: bool,
+    pending_dialog: Option<PendingDialog>,
 
     // Live system data caches
     radios: RadioSnapshot,
@@ -222,6 +286,10 @@ pub struct Overlay {
     battery_info: (Option<i32>, bool, Option<Duration>),
     power_has_modes: bool,
     power_mode: Option<windows::core::GUID>,
+    last_clock_key: (i32, u32, u32, u32, u32),
+    radios_in_flight: bool,
+    media_in_flight: bool,
+    brightness_in_flight: bool,
 
     // Brightness keys state
     brightness_steps: i32,
@@ -244,6 +312,7 @@ pub struct Overlay {
     mouse: (f32, f32),
     hovered_tooltip: Option<String>,
     hovered_cursor: u8, // 0=arrow, 1=hand, 2=sizeall
+    hovered_hit_idx: Option<usize>,
     mouse_down_action: Option<HitAction>,
     mouse_down_press_key: Option<u64>,
     dragging_tile: Option<(usize, (f32, f32), (f32, f32))>, // (idx, start_board_xy, delta_board_xy)
@@ -256,10 +325,11 @@ pub struct Overlay {
 
     // VSync pacer thread state
     vsync_active: Arc<AtomicBool>,
+    vsync_stop: Arc<AtomicBool>,
     vsync_pending: Arc<AtomicBool>,
     vsync_output: Arc<Mutex<Option<IDXGIOutput1>>>,
     vsync_hz: Arc<AtomicU32>,
-    vsync_thread: Option<std::thread::Thread>,
+    vsync_join: Option<JoinHandle<()>>,
 }
 
 impl Overlay {
@@ -267,7 +337,7 @@ impl Overlay {
 
     pub fn new(config: Config) -> Box<Self> {
         let (bg_tx, bg_rx) = mpsc::channel();
-        let mut boxed = Box::new(Self {
+        let inner = Box::new(RefCell::new(OverlayInner {
             hwnd: HWND::default(),
             config,
             visible: false,
@@ -313,6 +383,8 @@ impl Overlay {
             drawn_amount: -1.0,
             dirty: true,
             presented_last_frame: false,
+            caret_timer_active: false,
+            pending_dialog: None,
             radios: RadioSnapshot::default(),
             media: MediaSnapshot::default(),
             media_art_bmp: None,
@@ -334,6 +406,10 @@ impl Overlay {
             battery_info: (None, true, None),
             power_has_modes: false,
             power_mode: None,
+            last_clock_key: (0, 0, 0, 0, 0),
+            radios_in_flight: false,
+            media_in_flight: false,
+            brightness_in_flight: false,
             brightness_steps: 0,
             reading_brightness: false,
             mixer_open: false,
@@ -348,6 +424,7 @@ impl Overlay {
             mouse: (-1000.0, -1000.0),
             hovered_tooltip: None,
             hovered_cursor: 0,
+            hovered_hit_idx: None,
             mouse_down_action: None,
             mouse_down_press_key: None,
             dragging_tile: None,
@@ -356,26 +433,29 @@ impl Overlay {
             bg_tx,
             bg_rx,
             vsync_active: Arc::new(AtomicBool::new(false)),
+            vsync_stop: Arc::new(AtomicBool::new(false)),
             vsync_pending: Arc::new(AtomicBool::new(false)),
             vsync_output: Arc::new(Mutex::new(None)),
             vsync_hz: Arc::new(AtomicU32::new(60)),
-            vsync_thread: None,
-        });
-        boxed.ensure_window();
-        boxed.start_vsync_thread();
-        boxed
+            vsync_join: None,
+        }));
+        let inner_ptr = &*inner as *const RefCell<OverlayInner>;
+        let hwnd = Self::create_window(inner_ptr);
+        {
+            let mut st = inner.borrow_mut();
+            st.hwnd = hwnd;
+            st.start_vsync_thread();
+        }
+        Box::new(Self { hwnd, inner })
     }
 
-    pub fn ensure_window(&mut self) -> HWND {
-        if !self.hwnd.is_invalid() && self.hwnd.0 != std::ptr::null_mut() {
-            return self.hwnd;
-        }
+    fn create_window(inner_ptr: *const RefCell<OverlayInner>) -> HWND {
         let class_w: Vec<u16> = Self::CLASS.encode_utf16().chain(std::iter::once(0)).collect();
         let title_w: Vec<u16> = "Control Centre\0".encode_utf16().collect();
         unsafe {
             let wc = WNDCLASSW {
                 style: CS_HREDRAW | CS_VREDRAW,
-                lpfnWndProc: Some(Self::wndproc),
+                lpfnWndProc: Some(OverlayInner::wndproc),
                 hInstance: HINSTANCE::default(),
                 hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 lpszClassName: PCWSTR(class_w.as_ptr()),
@@ -397,17 +477,243 @@ impl Overlay {
                 None,
             )
             .expect("CreateWindowExW Overlay");
-            self.hwnd = hwnd;
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, self as *mut Overlay as isize);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, inner_ptr as isize);
             hwnd
         }
     }
 
+    pub fn with_config<R>(&self, f: impl FnOnce(&Config) -> R) -> R {
+        f(&self.inner.borrow().config)
+    }
+
+    pub fn with_config_mut<R>(&mut self, f: impl FnOnce(&mut Config) -> R) -> R {
+        f(&mut self.inner.borrow_mut().config)
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.inner.borrow().visible
+    }
+
+    pub fn set_skip_unchanged(&mut self, v: bool) {
+        self.inner.borrow_mut().skip_unchanged = v;
+    }
+
+    pub fn live_frames(&self) -> usize {
+        self.inner.borrow().live_frames
+    }
+
+    pub fn has_gpu(&self) -> bool {
+        self.inner.borrow().gpu.is_some()
+    }
+
+    pub fn gpu_captured_brightness(&self) -> f64 {
+        self.inner
+            .borrow()
+            .gpu
+            .as_ref()
+            .map(|g| g.captured_brightness())
+            .unwrap_or(-1.0)
+    }
+
+    pub fn toggle(&mut self) {
+        let should_dismiss = {
+            let st = self.inner.borrow();
+            st.visible && !st.closing && !st.warming
+        };
+        if should_dismiss {
+            self.dismiss();
+        } else {
+            self.open();
+        }
+    }
+
+    pub fn toggle_from_click(&mut self, within_ms: u64) {
+        let closed_by_click = {
+            let mut st = self.inner.borrow_mut();
+            let hit = st
+                .lost_focus_at
+                .map(|t| t.elapsed() < Duration::from_millis(within_ms))
+                .unwrap_or(false);
+            st.lost_focus_at = None;
+            hit
+        };
+        if !closed_by_click {
+            self.toggle();
+        }
+    }
+
+    pub fn warm_up(&mut self) {
+        self.inner.borrow_mut().warm_up();
+    }
+
+    pub fn open(&mut self) {
+        // Release RefCell borrow around ShowWindow / SetForegroundWindow so nested WM_ACTIVATE cannot collide!
+        let bounds = monitor_bounds_at_cursor();
+        let mid = rect_middle(bounds);
+        let hwnd = self.hwnd;
+
+        let already_same_monitor = {
+            let mut st = self.inner.borrow_mut();
+            if st.warming {
+                st.finish_closing_inner(false);
+            }
+            if st.visible && st.monitor_point == mid {
+                st.closing = false;
+                st.editing = false;
+                st.close_sheet();
+                st.close_mixer();
+                st.rebuild();
+                unsafe {
+                    let _ = KillTimer(hwnd, TIMER_IDLE_TRIM);
+                    SetTimer(hwnd, TIMER_TICK, 1000, None);
+                }
+                st.set_vsync_active(true);
+                st.animate(true);
+                true
+            } else {
+                false
+            }
+        };
+        if already_same_monitor {
+            unsafe {
+                let _ = SetForegroundWindow(hwnd);
+            }
+            return;
+        }
+
+        let was_visible = self.inner.borrow().visible;
+        if was_visible {
+            self.finish_closing();
+        }
+
+        let (w, h) = {
+            let mut st = self.inner.borrow_mut();
+            st.prepare_before_show(bounds)
+        };
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                bounds.left,
+                bounds.top,
+                w as i32,
+                h as i32,
+                SWP_NOACTIVATE,
+            );
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                bounds.left,
+                bounds.top,
+                w as i32,
+                h as i32,
+                SWP_NOACTIVATE,
+            );
+        }
+        {
+            let mut st = self.inner.borrow_mut();
+            st.prepare_after_show(bounds, w, h);
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_IDLE_TRIM);
+                SetTimer(hwnd, TIMER_TICK, 1000, None);
+            }
+            st.set_vsync_active(true);
+            st.render_frame();
+            st.cloak(false);
+            if !st.closing {
+                st.animate(true);
+            }
+            st.start_live();
+            st.render_frame();
+        }
+        unsafe {
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+
+    pub fn dismiss(&mut self) {
+        let should_finish = {
+            let mut st = self.inner.borrow_mut();
+            if st.warming {
+                true
+            } else {
+                st.dismiss();
+                false
+            }
+        };
+        if should_finish {
+            self.finish_closing();
+        }
+    }
+
+    fn finish_closing(&mut self) {
+        let hwnd = self.hwnd;
+        self.inner.borrow_mut().finish_closing_inner(false);
+        unsafe {
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+
+    pub fn step_brightness(&mut self, direction: i32) {
+        self.inner.borrow_mut().step_brightness(direction);
+    }
+
+    pub fn render_preview(
+        &mut self,
+        out_path: &Path,
+        width: u32,
+        height: u32,
+        editing: bool,
+        sheet_name: &str,
+    ) -> Result<(), String> {
+        self.inner
+            .borrow_mut()
+            .render_preview(out_path, width, height, editing, sheet_name)
+    }
+}
+
+impl Drop for Overlay {
+    fn drop(&mut self) {
+        let join = {
+            let mut st = self.inner.borrow_mut();
+            st.vsync_stop.store(true, Ordering::Release);
+            st.vsync_active.store(false, Ordering::Release);
+            if let Some(ref h) = st.vsync_join {
+                h.thread().unpark();
+            }
+            st.vsync_join.take()
+        };
+        if let Some(h) = join {
+            let _ = h.join();
+        }
+        if !self.hwnd.is_invalid() && !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_TICK);
+                let _ = KillTimer(self.hwnd, TIMER_CARET);
+                let _ = KillTimer(self.hwnd, TIMER_IDLE_TRIM);
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+impl OverlayInner {
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+        if self.visible {
+            self.set_vsync_active(true);
+        }
+    }
+
     fn start_vsync_thread(&mut self) {
-        if self.vsync_thread.is_some() {
+        if self.vsync_join.is_some() {
             return;
         }
         let active = self.vsync_active.clone();
+        let stop = self.vsync_stop.clone();
         let pending = self.vsync_pending.clone();
         let out_slot = self.vsync_output.clone();
         let hz_slot = self.vsync_hz.clone();
@@ -424,8 +730,14 @@ impl Overlay {
             };
             let mut last_tick = Instant::now();
             loop {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
                 if !active.load(Ordering::Acquire) {
                     std::thread::park();
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
                     last_tick = Instant::now();
                     continue;
                 }
@@ -439,9 +751,10 @@ impl Overlay {
                     let _ = unsafe { DwmFlush() };
                 }
 
-                // Enforce the monitor's refresh period if WaitForVBlank returns early (e.g. VRR/G-Sync).
+                // Only sleep if WaitForVBlank/DwmFlush returned way too early (e.g. VRR/headless).
+                // Using 0.85x period prevents beating against 59.94 / 119.88 / 143.99 Hz integer Hz reports.
                 let elapsed = last_tick.elapsed();
-                if elapsed < period {
+                if elapsed < period.mul_f64(0.85) {
                     let rem = period - elapsed;
                     if let Some(t) = timer {
                         let due_100ns = -((rem.as_nanos() / 100) as i64).max(1);
@@ -456,60 +769,41 @@ impl Overlay {
                 }
                 last_tick = Instant::now();
 
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
                 if !active.load(Ordering::Acquire) {
                     continue;
                 }
                 if !pending.swap(true, Ordering::AcqRel) {
-                    unsafe {
-                        let _ = PostMessageW(HWND(hwnd_raw as _), WM_APP_VSYNC, WPARAM(0), LPARAM(0));
+                    let posted = unsafe {
+                        PostMessageW(HWND(hwnd_raw as _), WM_APP_VSYNC, WPARAM(0), LPARAM(0))
+                    };
+                    if posted.is_err() {
+                        pending.store(false, Ordering::Release);
                     }
                 }
             }
+            if let Some(t) = timer {
+                unsafe {
+                    let _ = CloseHandle(t);
+                }
+            }
         });
-        self.vsync_thread = Some(handle.thread().clone());
+        self.vsync_join = Some(handle);
     }
 
     fn set_vsync_active(&self, on: bool) {
         self.vsync_active.store(on, Ordering::Release);
         if on {
             self.vsync_pending.store(false, Ordering::Release);
-            if let Some(ref t) = self.vsync_thread {
-                t.unpark();
+            if let Some(ref h) = self.vsync_join {
+                h.thread().unpark();
             }
         }
     }
 
-    pub fn has_gpu(&self) -> bool {
-        self.gpu.is_some()
-    }
-
-    pub fn gpu_captured_brightness(&self) -> f64 {
-        self.gpu
-            .as_ref()
-            .map(|g| g.captured_brightness())
-            .unwrap_or(-1.0)
-    }
-
-    pub fn toggle(&mut self) {
-        if self.visible && !self.closing && !self.warming {
-            self.dismiss();
-        } else {
-            self.open();
-        }
-    }
-
-    pub fn toggle_from_click(&mut self, within_ms: u64) {
-        let closed_by_click = self
-            .lost_focus_at
-            .map(|t| t.elapsed() < Duration::from_millis(within_ms))
-            .unwrap_or(false);
-        self.lost_focus_at = None;
-        if !closed_by_click {
-            self.toggle();
-        }
-    }
-
-    pub fn warm_up(&mut self) {
+    fn warm_up(&mut self) {
         if self.visible {
             return;
         }
@@ -535,6 +829,13 @@ impl Overlay {
                     self.gpu = Some(g);
                 }
             }
+        } else {
+            // Still mode: release any unused live GPU, keep a warm D3D11 + D2D device + fonts.
+            self.gpu = None;
+            if let Ok(mut slot) = self.vsync_output.lock() {
+                *slot = None;
+            }
+            self.ensure_still_device();
         }
         if let Some(ref mut g) = self.gpu {
             g.release_surfaces();
@@ -542,83 +843,28 @@ impl Overlay {
         trim_process_memory();
     }
 
-    pub fn open(&mut self) {
-        if self.warming {
-            self.finish_closing();
-        }
-        let bounds = monitor_bounds_at_cursor();
-        let mid = rect_middle(bounds);
-        if self.visible && self.monitor_point == mid {
-            self.closing = false;
-            self.editing = false;
-            self.close_sheet();
-            self.close_mixer();
-            self.rebuild();
-            unsafe {
-                let _ = SetForegroundWindow(self.hwnd);
-                SetTimer(self.hwnd, TIMER_TICK, 1000, None);
-            }
-            self.set_vsync_active(true);
-            self.animate(true);
-            return;
-        }
-        if self.visible {
-            self.finish_closing();
-        }
-        self.prepare(bounds, true);
-        unsafe {
-            let _ = SetForegroundWindow(self.hwnd);
-            SetTimer(self.hwnd, TIMER_TICK, 1000, None);
-        }
-        self.set_vsync_active(true);
-        // Draw initial un-cloaked frame, then reveal and start animation + live capture.
-        self.render_frame();
-        self.cloak(false);
-        if !self.closing {
-            self.animate(true);
-        }
-        self.start_live();
-        self.render_frame();
-    }
-
-    fn prepare(&mut self, bounds: RECT, activate: bool) {
+    fn prepare_before_show(&mut self, bounds: RECT) -> (u32, u32) {
         self.closing = false;
         self.opening_epoch += 1;
         self.open_frames = 0;
+        self.radios_in_flight = false;
+        self.media_in_flight = false;
+        self.brightness_in_flight = false;
         self.bounds = bounds;
         self.monitor_point = rect_middle(bounds);
         self.vsync_hz
             .store(monitor_refresh_hz(self.monitor_point), Ordering::Relaxed);
         self.presented_last_frame = false;
-        let hwnd = self.ensure_window();
         self.cloak(true);
         let w = (bounds.right - bounds.left).max(1) as u32;
         let h = (bounds.bottom - bounds.top).max(1) as u32;
         self.shot_bgra = Some((w, h, capture_screen_bgra(bounds)));
+        (w, h)
+    }
 
-        unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                bounds.left,
-                bounds.top,
-                w as i32,
-                h as i32,
-                SWP_NOACTIVATE,
-            );
-            let _ = ShowWindow(hwnd, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                bounds.left,
-                bounds.top,
-                w as i32,
-                h as i32,
-                SWP_NOACTIVATE,
-            );
-        }
+    fn prepare_after_show(&mut self, bounds: RECT, w: u32, h: u32) {
         self.visible = true;
-        let dpi_u = unsafe { GetDpiForWindow(hwnd) };
+        let dpi_u = unsafe { GetDpiForWindow(self.hwnd) };
         self.dpi = if dpi_u > 0 { dpi_u as f32 } else { 96.0 };
         let scale = self.dpi / 96.0;
         self.screen_w = w as f32 / scale;
@@ -633,8 +879,15 @@ impl Overlay {
         self.brightness_touched = false;
 
         if !self.prepare_live(bounds) {
+            // Release unused live GPU if live mode was turned off in tray.
+            if !self.config.live {
+                self.gpu = None;
+                if let Ok(mut slot) = self.vsync_output.lock() {
+                    *slot = None;
+                }
+            }
             self.ensure_still_graphics(w, h);
-            self.show_still();
+            self.show_still(false);
         }
         self.refresh_sync_tiles();
         self.poll_async_tiles(true);
@@ -653,11 +906,7 @@ impl Overlay {
         }
     }
 
-    pub fn dismiss(&mut self) {
-        if self.warming {
-            self.finish_closing();
-            return;
-        }
+    fn dismiss(&mut self) {
         if !self.visible || self.closing {
             return;
         }
@@ -665,21 +914,28 @@ impl Overlay {
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_TICK);
         }
+        self.sync_caret_timer(false);
         self.editing = false;
         self.animate(false);
     }
 
-    fn finish_closing(&mut self) {
+    fn finish_closing_inner(&mut self, hide_window: bool) {
         self.closing = true;
         self.opening_epoch += 1;
+        self.radios_in_flight = false;
+        self.media_in_flight = false;
+        self.brightness_in_flight = false;
         self.set_vsync_active(false);
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_TICK);
         }
+        self.sync_caret_timer(false);
         self.stop_live();
-        unsafe {
-            let _ = SetWindowDisplayAffinity(self.hwnd, WDA_NONE);
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        if hide_window {
+            unsafe {
+                let _ = SetWindowDisplayAffinity(self.hwnd, WDA_NONE);
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
         }
         self.visible = false;
         self.closing = false;
@@ -697,13 +953,19 @@ impl Overlay {
         self.app_icon_cache.clear();
         self.dragging_tile = None;
         self.dragging_slider = None;
+        self.drag_sheet_text = false;
+        self.mouse_down_action = None;
+        self.mouse_down_press_key = None;
+        self.hovered_hit_idx = None;
+        self.hovered_tooltip = None;
 
-        // Release all full-resolution GPU surfaces (~65 MB at 1440p) while keeping the
-        // D3D11 device, compiled shaders, and Direct2D/font cache warm for instant re-open.
-        if let Some(ref d2d) = self.d2d {
+        // Release all full-resolution GPU surfaces (~65 MB at 1440p) + D2D caches while keeping
+        // the D3D11 device, compiled shaders, and DirectWrite font set warm for instant re-open.
+        if let Some(ref mut d2d) = self.d2d {
             unsafe {
                 d2d.dc.SetTarget(None);
             }
+            d2d.clear_caches();
         }
         self.ui_d2d_target = None;
         self.ui_srv = None;
@@ -712,7 +974,24 @@ impl Overlay {
         if let Some(ref mut g) = self.gpu {
             g.release_surfaces();
         }
-        trim_process_memory();
+        // Delay working-set trim by 15 seconds so quick re-opens have zero page-fault cost.
+        unsafe {
+            SetTimer(self.hwnd, TIMER_IDLE_TRIM, 15_000, None);
+        }
+    }
+
+    fn sync_caret_timer(&mut self, active: bool) {
+        if self.caret_timer_active == active {
+            return;
+        }
+        self.caret_timer_active = active;
+        unsafe {
+            if active {
+                SetTimer(self.hwnd, TIMER_CARET, 530, None);
+            } else {
+                let _ = KillTimer(self.hwnd, TIMER_CARET);
+            }
+        }
     }
 
     fn animate(&mut self, opening: bool) {
@@ -724,7 +1003,7 @@ impl Overlay {
             self.fade_anim = ScalarAnim::new(cur_fade, 0.0, 150, 0.0);
             self.pop_anim = ScalarAnim::new(1.0, 0.94, 150, 0.0);
         }
-        self.dirty = true;
+        self.mark_dirty();
     }
 
     // ---- Live GPU & Still SwapChain setup ----------------------------------
@@ -736,8 +1015,18 @@ impl Overlay {
         w: u32,
         h: u32,
         reuse_d2d: bool,
+        alloc_ui_surface: bool,
     ) -> Result<(), String> {
         unsafe {
+            // Release old swapchain/targets first before creating a new swapchain for this HWND.
+            if let Some(ref d2d) = self.d2d {
+                d2d.dc.SetTarget(None);
+            }
+            self.ui_d2d_target = None;
+            self.ui_srv = None;
+            self.ui_tex = None;
+            self.swap_chain = None;
+
             let dxgi_dev: IDXGIDevice = device.cast().map_err(|e| format!("IDXGIDevice: {e}"))?;
             let adapter = dxgi_dev.GetAdapter().map_err(|e| format!("GetAdapter: {e}"))?;
             let factory: IDXGIFactory2 = adapter.GetParent().map_err(|e| format!("IDXGIFactory2: {e}"))?;
@@ -764,44 +1053,57 @@ impl Overlay {
                         .map_err(|e| format!("CreateSwapChainForHwnd: {e}"))?
                 }
             };
-            let d2d = if reuse_d2d && self.d2d.is_some() {
+
+            let target_dev_id = D2dRenderer::device_identity(device);
+            let can_reuse = reuse_d2d
+                && self
+                    .d2d
+                    .as_ref()
+                    .map(|d| d.owner_device_id == target_dev_id)
+                    .unwrap_or(false);
+            let d2d = if can_reuse {
                 self.d2d.take().unwrap()
             } else {
                 D2dRenderer::new(device)?
             };
 
-            // Allocate cached offscreen UI texture for 0-CPU live background compositing
-            let ui_desc = D3D11_TEXTURE2D_DESC {
-                Width: w,
-                Height: h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
-                ..Default::default()
+            let (ui_tex, ui_srv, ui_d2d_target) = if alloc_ui_surface {
+                let ui_desc = D3D11_TEXTURE2D_DESC {
+                    Width: w,
+                    Height: h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+                    ..Default::default()
+                };
+                let mut tex: Option<ID3D11Texture2D> = None;
+                device
+                    .CreateTexture2D(&ui_desc, None, Some(&mut tex))
+                    .map_err(|e| format!("CreateTexture2D ui: {e}"))?;
+                let tex = tex.unwrap();
+                let mut srv: Option<ID3D11ShaderResourceView> = None;
+                device
+                    .CreateShaderResourceView(&tex, None, Some(&mut srv))
+                    .map_err(|e| format!("CreateSRV ui: {e}"))?;
+                let ui_surface: IDXGISurface =
+                    tex.cast().map_err(|e| format!("ui surface: {e}"))?;
+                let target = d2d.bind_surface(&ui_surface, self.dpi)?;
+                d2d.dc.SetTarget(None);
+                (Some(tex), srv, Some(target))
+            } else {
+                (None, None, None)
             };
-            let mut ui_tex: Option<ID3D11Texture2D> = None;
-            device
-                .CreateTexture2D(&ui_desc, None, Some(&mut ui_tex))
-                .map_err(|e| format!("CreateTexture2D ui: {e}"))?;
-            let ui_tex = ui_tex.unwrap();
-            let mut ui_srv: Option<ID3D11ShaderResourceView> = None;
-            device
-                .CreateShaderResourceView(&ui_tex, None, Some(&mut ui_srv))
-                .map_err(|e| format!("CreateSRV ui: {e}"))?;
-            let ui_surface: IDXGISurface = ui_tex.cast().map_err(|e| format!("ui surface: {e}"))?;
-            let ui_d2d_target = d2d.bind_surface(&ui_surface, self.dpi)?;
-            d2d.dc.SetTarget(None);
 
             self.d3d_device = Some(device.clone());
             self.d3d_ctx = Some(ctx.clone());
             self.swap_chain = Some(sc);
             self.d2d = Some(d2d);
-            self.ui_tex = Some(ui_tex);
+            self.ui_tex = ui_tex;
             self.ui_srv = ui_srv;
-            self.ui_d2d_target = Some(ui_d2d_target);
+            self.ui_d2d_target = ui_d2d_target;
             self.ui_dirty = true;
             self.ui_pop_drawn = -1.0;
             // Clear bitmap caches tied to previous D2D device
@@ -809,23 +1111,27 @@ impl Overlay {
             self.backdrop_bmp = None;
             self.tile_lenses.clear();
             self.mixer_lenses.clear();
-            if !reuse_d2d {
+            if !can_reuse {
                 self.media_art_bmp = None;
+                self.media_art_key.clear();
                 self.app_icon_cache.clear();
             }
             Ok(())
         }
     }
 
-    fn ensure_still_graphics(&mut self, w: u32, h: u32) {
-        let need_new = self.swap_chain.is_none() || self.d2d.is_none();
-        if !need_new {
-            if let Some(ref sc) = self.swap_chain {
-                if let Ok(desc) = unsafe { sc.GetDesc1() } {
-                    if desc.Width == w && desc.Height == h {
-                        return;
+    fn ensure_still_device(&mut self) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+        if let (Some(ref d), Some(ref c)) = (&self.d3d_device, &self.d3d_ctx) {
+            if unsafe { d.GetDeviceRemovedReason() }.is_ok() {
+                if self.d2d.is_none()
+                    || self.d2d.as_ref().map(|r| r.owner_device_id)
+                        != Some(D2dRenderer::device_identity(d))
+                {
+                    if let Ok(d2d) = D2dRenderer::new(d) {
+                        self.d2d = Some(d2d);
                     }
                 }
+                return Some((d.clone(), c.clone()));
             }
         }
         unsafe {
@@ -862,8 +1168,35 @@ impl Overlay {
                 );
             }
             if let (Some(d), Some(c)) = (dev, ctx) {
-                let _ = self.create_swapchain_and_d2d(&d, &c, w, h, false);
+                self.d3d_device = Some(d.clone());
+                self.d3d_ctx = Some(c.clone());
+                if let Ok(d2d) = D2dRenderer::new(&d) {
+                    self.d2d = Some(d2d);
+                }
+                Some((d, c))
+            } else {
+                None
             }
+        }
+    }
+
+    fn ensure_still_graphics(&mut self, w: u32, h: u32) {
+        let device_ok = self
+            .d3d_device
+            .as_ref()
+            .map(|d| unsafe { d.GetDeviceRemovedReason() }.is_ok())
+            .unwrap_or(false);
+        if device_ok && self.swap_chain.is_some() && self.d2d.is_some() {
+            if let Some(ref sc) = self.swap_chain {
+                if let Ok(desc) = unsafe { sc.GetDesc1() } {
+                    if desc.Width == w && desc.Height == h {
+                        return;
+                    }
+                }
+            }
+        }
+        if let Some((d, c)) = self.ensure_still_device() {
+            let _ = self.create_swapchain_and_d2d(&d, &c, w, h, true, false);
         }
     }
 
@@ -877,7 +1210,12 @@ impl Overlay {
         let monitor = unsafe { MonitorFromPoint(POINT { x: mid.0, y: mid.1 }, MONITOR_DEFAULTTONEAREST) };
 
         let need_gpu = match &self.gpu {
-            Some(g) => g.monitor != monitor || g.width != w || g.height != h,
+            Some(g) => {
+                g.monitor != monitor
+                    || g.width != w
+                    || g.height != h
+                    || unsafe { g.device.GetDeviceRemovedReason() }.is_err()
+            }
             None => true,
         };
         if need_gpu {
@@ -886,7 +1224,7 @@ impl Overlay {
                 Ok(g) => {
                     let dev = g.device.clone();
                     let ctx = g.context.clone();
-                    if let Err(e) = self.create_swapchain_and_d2d(&dev, &ctx, w, h, false) {
+                    if let Err(e) = self.create_swapchain_and_d2d(&dev, &ctx, w, h, false, true) {
                         self.fail_live(&e);
                         return false;
                     }
@@ -909,12 +1247,14 @@ impl Overlay {
                 .as_ref()
                 .and_then(|sc| unsafe { sc.GetDesc1().ok() })
                 .map(|d| d.Width != w || d.Height != h)
-                .unwrap_or(true);
+                .unwrap_or(true)
+                || self.ui_srv.is_none()
+                || self.ui_d2d_target.is_none();
             if sc_mismatch {
                 if let Some(ref g) = self.gpu {
                     let dev = g.device.clone();
                     let ctx = g.context.clone();
-                    if let Err(e) = self.create_swapchain_and_d2d(&dev, &ctx, w, h, true) {
+                    if let Err(e) = self.create_swapchain_and_d2d(&dev, &ctx, w, h, true, true) {
                         self.fail_live(&e);
                         return false;
                     }
@@ -923,7 +1263,10 @@ impl Overlay {
         }
 
         if let (Some(ref mut g), Some((sw, _sh, ref px))) = (&mut self.gpu, &self.shot_bgra) {
-            g.show(px, sw * 4);
+            if let Err(e) = g.show(px, sw * 4) {
+                self.fail_live(&e);
+                return false;
+            }
         }
         // Screenshot is now on the GPU; free the ~15 MB CPU buffer immediately.
         self.shot_bgra = None;
@@ -942,8 +1285,7 @@ impl Overlay {
         }
         let excluded = unsafe { SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok() };
         if !excluded {
-            self.stop_live();
-            self.show_still();
+            self.fail_live("SetWindowDisplayAffinity failed");
             return;
         }
         if let Some(ref mut g) = self.gpu {
@@ -964,26 +1306,45 @@ impl Overlay {
         }
     }
 
-    fn show_still(&mut self) {
+    fn show_still(&mut self, rebuild_lenses: bool) {
         self.showing_live = false;
         if self.shot_bgra.is_none() {
             let w = (self.bounds.right - self.bounds.left).max(1) as u32;
             let h = (self.bounds.bottom - self.bounds.top).max(1) as u32;
-            self.shot_bgra = Some((w, h, capture_screen_bgra(self.bounds)));
+            if self.visible {
+                self.cloak(true);
+                unsafe {
+                    let _ = DwmFlush();
+                }
+            }
+            let px = capture_screen_bgra(self.bounds);
+            if self.visible {
+                self.cloak(false);
+            }
+            self.shot_bgra = Some((w, h, px));
         }
-        let (w, h, px_clone) = match &self.shot_bgra {
-            Some((w, h, px)) => (*w, *h, px.clone()),
-            None => return,
+        let Some((w, h, px)) = self.shot_bgra.take() else {
+            return;
         };
-        self.photograph(&px_clone, w as usize, h as usize);
+        self.photograph(&px, w as usize, h as usize);
         if let Some(ref d2d) = self.d2d {
-            self.plain_bmp = d2d.create_bitmap_bgra(w, h, &px_clone);
+            self.plain_bmp = d2d.create_bitmap_bgra(w, h, &px);
         }
-        self.apply_cpu_lenses();
-        self.dirty = true;
+        if rebuild_lenses {
+            self.apply_cpu_lenses();
+        }
+        self.mark_dirty();
     }
 
     fn fail_live(&mut self, err: &str) {
+        // Recover the desktop image from GPU before tearing down so we never photograph our own overlay.
+        if self.shot_bgra.is_none() {
+            if let Some(ref g) = self.gpu {
+                if let Some(px) = g.readback_screen() {
+                    self.shot_bgra = Some((g.width, g.height, px));
+                }
+            }
+        }
         self.stop_live();
         self.gpu = None;
         if let Ok(mut slot) = self.vsync_output.lock() {
@@ -995,8 +1356,98 @@ impl Overlay {
         let w = (self.bounds.right - self.bounds.left).max(1) as u32;
         let h = (self.bounds.bottom - self.bounds.top).max(1) as u32;
         self.ensure_still_graphics(w, h);
-        self.show_still();
+        self.show_still(true);
         log_error(&format!("live background unavailable: {err}"));
+    }
+
+    fn handle_device_lost(&mut self) {
+        log_error("graphics device lost; rebuilding");
+        self.stop_live();
+        if let Some(ref d2d) = self.d2d {
+            unsafe {
+                d2d.dc.SetTarget(None);
+            }
+        }
+        self.ui_d2d_target = None;
+        self.ui_srv = None;
+        self.ui_tex = None;
+        self.swap_chain = None;
+        self.plain_bmp = None;
+        self.backdrop_bmp = None;
+        self.tile_lenses.clear();
+        self.mixer_lenses.clear();
+        self.media_art_bmp = None;
+        self.media_art_key.clear();
+        self.app_icon_cache.clear();
+        self.d2d = None;
+        self.d3d_ctx = None;
+        self.d3d_device = None;
+        self.gpu = None;
+        if let Ok(mut slot) = self.vsync_output.lock() {
+            *slot = None;
+        }
+        if !self.visible {
+            return;
+        }
+        let bounds = self.bounds;
+        let w = (bounds.right - bounds.left).max(1) as u32;
+        let h = (bounds.bottom - bounds.top).max(1) as u32;
+        self.cloak(true);
+        unsafe {
+            let _ = DwmFlush();
+        }
+        self.shot_bgra = Some((w, h, capture_screen_bgra(bounds)));
+        if !self.prepare_live(bounds) {
+            self.ensure_still_graphics(w, h);
+            self.show_still(true);
+        } else {
+            self.start_live();
+        }
+        self.cloak(false);
+        self.rebuild();
+    }
+
+    fn reconfigure_display(&mut self, new_bounds: RECT, new_dpi: Option<f32>) {
+        if !self.visible {
+            return;
+        }
+        self.bounds = new_bounds;
+        self.monitor_point = rect_middle(new_bounds);
+        self.vsync_hz
+            .store(monitor_refresh_hz(self.monitor_point), Ordering::Relaxed);
+        let w = (new_bounds.right - new_bounds.left).max(1) as u32;
+        let h = (new_bounds.bottom - new_bounds.top).max(1) as u32;
+        self.dpi = new_dpi.unwrap_or_else(|| {
+            let d = unsafe { GetDpiForWindow(self.hwnd) };
+            if d > 0 { d as f32 } else { 96.0 }
+        });
+        let scale = self.dpi / 96.0;
+        self.screen_w = w as f32 / scale;
+        self.screen_h = h as f32 / scale;
+
+        self.cloak(true);
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                new_bounds.left,
+                new_bounds.top,
+                w as i32,
+                h as i32,
+                SWP_NOACTIVATE,
+            );
+            let _ = DwmFlush();
+        }
+        self.shot_bgra = Some((w, h, capture_screen_bgra(new_bounds)));
+        self.stop_live();
+        if !self.prepare_live(new_bounds) {
+            self.ensure_still_graphics(w, h);
+            self.show_still(true);
+        } else {
+            self.start_live();
+        }
+        self.cloak(false);
+        self.rebuild();
     }
 
     fn photograph(&mut self, shot_bgra: &[u8], w: usize, h: usize) {
@@ -1050,7 +1501,7 @@ impl Overlay {
     fn rebuild(&mut self) {
         self.fit_to_screen();
         self.apply_cpu_lenses();
-        self.dirty = true;
+        self.mark_dirty();
     }
 
     fn apply_cpu_lenses(&mut self) {
@@ -1116,52 +1567,147 @@ impl Overlay {
 
     // ---- Async & Sync Tile Data Refresh ------------------------------------
 
-    fn refresh_sync_tiles(&mut self) {
-        self.vol_level = Audio::volume();
-        self.vol_muted = Audio::muted(0).unwrap_or(false);
-        self.mic_muted = Audio::muted(1).unwrap_or(false);
-        self.dark_mode = SystemToggles::dark_mode();
-        self.hdr_on = Hdr::state(self.monitor_point).unwrap_or(false);
-        self.night_light_on = NightLight::state().unwrap_or(false);
-        self.focus_on = DoNotDisturb::state().unwrap_or(false);
-        self.cpu_val = Stats::cpu();
-        self.ram_val = Stats::ram();
-        self.disk_val = Stats::disk();
-        self.battery_info = Power::battery();
-        self.power_has_modes = Power::has_modes();
-        self.power_mode = if self.power_has_modes { Power::mode() } else { None };
-        self.dirty = true;
+    fn has_tile(&self, kind: &str) -> bool {
+        self.config.tiles.iter().any(|t| t.tile_type == kind)
     }
 
-    fn poll_async_tiles(&self, include_brightness: bool) {
+    fn refresh_sync_tiles(&mut self) {
+        let mut changed = false;
+
+        if self.has_tile("volume") || self.has_tile("mute") {
+            let vol = Audio::volume();
+            let vol_changed = match (self.vol_level, vol) {
+                (Some(a), Some(b)) => (a - b).abs() > 1e-4,
+                (None, None) => false,
+                _ => true,
+            };
+            if vol_changed {
+                self.vol_level = vol;
+                changed = true;
+            }
+            let vm = Audio::muted(0).unwrap_or(false);
+            if vm != self.vol_muted {
+                self.vol_muted = vm;
+                changed = true;
+            }
+        }
+        if self.has_tile("mic") {
+            let mm = Audio::muted(1).unwrap_or(false);
+            if mm != self.mic_muted {
+                self.mic_muted = mm;
+                changed = true;
+            }
+        }
+        if self.has_tile("darkmode") {
+            let dm = SystemToggles::dark_mode();
+            if dm != self.dark_mode {
+                self.dark_mode = dm;
+                changed = true;
+            }
+        }
+        if self.has_tile("hdr") {
+            let hdr = Hdr::state(self.monitor_point).unwrap_or(false);
+            if hdr != self.hdr_on {
+                self.hdr_on = hdr;
+                changed = true;
+            }
+        }
+        if self.has_tile("nightlight") {
+            let nl = NightLight::state().unwrap_or(false);
+            if nl != self.night_light_on {
+                self.night_light_on = nl;
+                changed = true;
+            }
+        }
+        if self.has_tile("focus") {
+            let fc = DoNotDisturb::state().unwrap_or(false);
+            if fc != self.focus_on {
+                self.focus_on = fc;
+                changed = true;
+            }
+        }
+        if self.has_tile("system") {
+            let cpu = Stats::cpu();
+            let ram = Stats::ram();
+            let disk = Stats::disk();
+            if (cpu * 100.0).round() as i32 != (self.cpu_val * 100.0).round() as i32
+                || (ram * 100.0).round() as i32 != (self.ram_val * 100.0).round() as i32
+                || (disk * 100.0).round() as i32 != (self.disk_val * 100.0).round() as i32
+            {
+                changed = true;
+            }
+            self.cpu_val = cpu;
+            self.ram_val = ram;
+            self.disk_val = disk;
+        }
+        if self.has_tile("battery") {
+            let bat = Power::battery();
+            let has_m = Power::has_modes();
+            let mode = if has_m { Power::mode() } else { None };
+            if bat != self.battery_info || has_m != self.power_has_modes || mode != self.power_mode {
+                self.battery_info = bat;
+                self.power_has_modes = has_m;
+                self.power_mode = mode;
+                changed = true;
+            }
+        }
+        if self.has_tile("clock") || self.has_tile("calendar") {
+            let now = Local::now();
+            let ck = (now.year(), now.month(), now.day(), now.hour(), now.minute());
+            if ck != self.last_clock_key {
+                self.last_clock_key = ck;
+                changed = true;
+            }
+        }
+
+        if changed {
+            self.mark_dirty();
+        }
+    }
+
+    fn poll_async_tiles(&mut self, include_brightness: bool) {
         let hwnd_raw = self.hwnd.0 as isize;
-        let tx = self.bg_tx.clone();
-        std::thread::spawn(move || {
-            let snap = Radios::snapshot_sync();
-            let _ = tx.send(BgEvent::Radios(snap));
-            post_bg(hwnd_raw);
-        });
+        let epoch = self.opening_epoch;
 
-        let tx = self.bg_tx.clone();
-        let last_key = self.media_art_key.clone();
-        std::thread::spawn(move || {
-            let snap = Media::snapshot_sync(&last_key);
-            let _ = tx.send(BgEvent::Media(snap));
-            post_bg(hwnd_raw);
-        });
+        if self.has_tile("connectivity") && !self.radios_in_flight {
+            self.radios_in_flight = true;
+            let tx = self.bg_tx.clone();
+            std::thread::spawn(move || {
+                let snap = Radios::snapshot_sync();
+                let _ = tx.send(BgEvent::Radios { epoch, snap });
+                post_bg(hwnd_raw);
+            });
+        }
 
-        if include_brightness {
+        if self.has_tile("media") && !self.media_in_flight {
+            self.media_in_flight = true;
+            let tx = self.bg_tx.clone();
+            let last_key = self.media_art_key.clone();
+            std::thread::spawn(move || {
+                let snap = Media::snapshot_sync(&last_key);
+                let _ = tx.send(BgEvent::Media { epoch, snap });
+                post_bg(hwnd_raw);
+            });
+        }
+
+        if include_brightness && self.has_tile("brightness") && !self.brightness_in_flight {
+            self.brightness_in_flight = true;
             let tx = self.bg_tx.clone();
             let pt = self.monitor_point;
             std::thread::spawn(move || {
                 let v = Brightness::get_sync(pt.0, pt.1, false);
-                let _ = tx.send(BgEvent::Brightness { monitor: pt, value: v });
+                let _ = tx.send(BgEvent::Brightness {
+                    epoch,
+                    monitor: pt,
+                    value: v,
+                });
                 post_bg(hwnd_raw);
             });
         }
     }
 
     fn poll_bluetooth_sheet(&mut self) {
+        let epoch = self.opening_epoch;
         if let Some(ref mut sheet) = self.sheet {
             if let SheetKind::Bluetooth(ref mut bt) = sheet.kind {
                 if bt.polling {
@@ -1179,6 +1725,7 @@ impl Overlay {
                         Vec::new()
                     };
                     let _ = tx.send(BgEvent::BluetoothList {
+                        epoch,
                         has_bt: r.has_bt,
                         bt_on: r.bt_on,
                         devices,
@@ -1189,38 +1736,69 @@ impl Overlay {
         }
     }
 
-    pub fn drain_bg_events(&mut self) {
+    fn drain_bg_events(&mut self) {
         let mut changed = false;
         while let Ok(ev) = self.bg_rx.try_recv() {
             match ev {
-                BgEvent::Radios(r) => {
+                BgEvent::Radios { epoch, snap: r } => {
+                    if epoch != self.opening_epoch || !self.visible {
+                        continue;
+                    }
+                    self.radios_in_flight = false;
                     if r != self.radios {
                         self.radios = r;
                         changed = true;
                     }
                 }
-                BgEvent::Media(m) => {
+                BgEvent::Media { epoch, snap: m } => {
+                    if epoch != self.opening_epoch || !self.visible {
+                        continue;
+                    }
+                    self.media_in_flight = false;
+                    let mut art_changed = false;
                     if let Some(ref bytes) = m.thumbnail_bytes {
                         if let Some(ref d2d) = self.d2d {
                             self.media_art_bmp = d2d.decode_image_bytes(bytes);
                             self.media_art_key = m.art_key.clone();
+                            art_changed = true;
                         }
-                    } else if !m.active || m.art_key.is_empty() {
+                    } else if !m.active || m.art_key.is_empty() || m.art_key != self.media_art_key {
+                        if self.media_art_bmp.is_some() || self.media_art_key != m.art_key {
+                            art_changed = true;
+                        }
                         self.media_art_bmp = None;
-                        self.media_art_key.clear();
+                        self.media_art_key = m.art_key.clone();
+                    }
+                    if art_changed
+                        || m.title != self.media.title
+                        || m.artist != self.media.artist
+                        || m.playing != self.media.playing
+                        || m.active != self.media.active
+                    {
+                        changed = true;
                     }
                     self.media = m;
-                    changed = true;
                 }
-                BgEvent::Brightness { monitor, value } => {
+                BgEvent::Brightness { epoch, monitor, value } => {
+                    if epoch != self.opening_epoch || !self.visible {
+                        continue;
+                    }
+                    self.brightness_in_flight = false;
                     if monitor == self.monitor_point {
-                        self.brightness_available = value.is_some();
+                        let new_avail = value.is_some();
+                        if new_avail != self.brightness_available || !self.brightness_known {
+                            changed = true;
+                        }
+                        self.brightness_available = new_avail;
                         self.brightness_known = true;
                         let captured = matches!(self.dragging_slider, Some((false, _, _)));
                         if !captured && !(self.brightness_touched && self.brightness_available) {
-                            self.brightness_level = value.unwrap_or(0.0);
+                            let new_lvl = value.unwrap_or(0.0);
+                            if (new_lvl - self.brightness_level).abs() > 1e-4 {
+                                self.brightness_level = new_lvl;
+                                changed = true;
+                            }
                         }
-                        changed = true;
                     }
                 }
                 BgEvent::StepBrightness { monitor, value } => {
@@ -1243,7 +1821,10 @@ impl Overlay {
                         }
                     }
                 }
-                BgEvent::BluetoothList { has_bt, bt_on, devices } => {
+                BgEvent::BluetoothList { epoch, has_bt, bt_on, devices } => {
+                    if epoch != self.opening_epoch || !self.visible {
+                        continue;
+                    }
                     if let Some(ref mut sheet) = self.sheet {
                         if let SheetKind::Bluetooth(ref mut bt) = sheet.kind {
                             bt.polling = false;
@@ -1255,7 +1836,10 @@ impl Overlay {
                         }
                     }
                 }
-                BgEvent::BluetoothSetResult { container, ok } => {
+                BgEvent::BluetoothSetResult { epoch, container, ok } => {
+                    if epoch != self.opening_epoch || !self.visible {
+                        continue;
+                    }
                     if let Some(ref mut sheet) = self.sheet {
                         if let SheetKind::Bluetooth(ref mut bt) = sheet.kind {
                             if !ok {
@@ -1269,12 +1853,12 @@ impl Overlay {
             }
         }
         if changed {
-            self.dirty = true;
+            self.mark_dirty();
         }
     }
 
     /// Keyboard brightness key handler (`BrightnessKeys`), works even when overlay is closed.
-    pub fn step_brightness(&mut self, direction: i32) {
+    fn step_brightness(&mut self, direction: i32) {
         self.brightness_steps += direction;
         if self.reading_brightness {
             return;
@@ -1294,7 +1878,7 @@ impl Overlay {
                     self.brightness_known = true;
                     self.brightness_touched = true;
                     self.brightness_level = next;
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
             }
             return;
@@ -1311,10 +1895,12 @@ impl Overlay {
 
     // ---- Mixer management --------------------------------------------------
 
-    pub fn open_mixer(&mut self) {
+    fn open_mixer(&mut self) {
         self.mixer_open = true;
         self.mixer_choosing_app = None;
-        self.rebuild_mixer(Audio::outputs(), Audio::apps());
+        let outputs = Audio::outputs();
+        let apps = Audio::apps_for_outputs(&outputs);
+        self.rebuild_mixer(outputs, apps);
     }
 
     fn close_mixer(&mut self) {
@@ -1328,7 +1914,7 @@ impl Overlay {
         self.mixer_strips.clear();
         self.mixer_lenses.clear();
         self.apply_cpu_lenses();
-        self.dirty = true;
+        self.mark_dirty();
     }
 
     fn mixer_sig(outputs: &[AudioOutput], apps: &[AudioApp]) -> String {
@@ -1353,27 +1939,40 @@ impl Overlay {
             return;
         }
         let outputs = Audio::outputs();
-        let apps = Audio::apps();
+        let apps = Audio::apps_for_outputs(&outputs);
         let sig = Self::mixer_sig(&outputs, &apps);
         if sig != self.mixer_signature && self.dragging_slider.is_none() {
             self.rebuild_mixer(outputs, apps);
         } else {
-            // Update strip levels/mutes
+            // Update strip levels/mutes; only mark dirty if something actually changed.
+            let mut changed = false;
             for (i, s) in self.mixer_strips.iter_mut().enumerate() {
                 if matches!(self.dragging_slider, Some((true, idx, _)) if idx == i) {
                     continue;
                 }
                 if s.is_master {
-                    s.level = Audio::volume().unwrap_or(0.0);
-                    s.muted = Audio::muted(0).unwrap_or(false);
+                    let lvl = Audio::volume().unwrap_or(0.0);
+                    let mutd = Audio::muted(0).unwrap_or(false);
+                    if (lvl - s.level).abs() > 1e-4 || mutd != s.muted {
+                        s.level = lvl;
+                        s.muted = mutd;
+                        changed = true;
+                    }
                 } else if let Some(ai) = s.app_index {
                     if let Some(app) = self.mixer_apps.get(ai) {
-                        s.level = app.level();
-                        s.muted = app.muted();
+                        let lvl = app.level();
+                        let mutd = app.muted();
+                        if (lvl - s.level).abs() > 1e-4 || mutd != s.muted {
+                            s.level = lvl;
+                            s.muted = mutd;
+                            changed = true;
+                        }
                     }
                 }
             }
-            self.dirty = true;
+            if changed {
+                self.mark_dirty();
+            }
         }
     }
 
@@ -1427,7 +2026,7 @@ impl Overlay {
         self.mixer_apps = apps;
         self.mixer_strips = strips;
         self.apply_cpu_lenses();
-        self.dirty = true;
+        self.mark_dirty();
     }
 
     fn compute_mixer_layout(&self) -> (f32, f32, f32, f32, f32, f32) {
@@ -1494,29 +2093,33 @@ impl Overlay {
     fn close_sheet(&mut self) {
         self.sheet = None;
         self.drag_sheet_text = false;
-        self.dirty = true;
+        self.sync_caret_timer(false);
+        self.mark_dirty();
     }
 
-    pub fn open_gallery(&mut self) {
+    fn open_gallery(&mut self) {
         self.sheet = Some(ActiveSheet::new(SheetKind::Gallery, 0));
-        self.dirty = true;
+        self.sync_caret_timer(false);
+        self.mark_dirty();
     }
 
-    pub fn open_tile_options(&mut self, tile_idx: usize) {
+    fn open_tile_options(&mut self, tile_idx: usize) {
         if let Some(tile) = self.config.tiles.get(tile_idx) {
             let ed = TileEditorState::new(tile_idx, tile);
             self.sheet = Some(ActiveSheet::new(SheetKind::Editor(ed), 0));
-            self.dirty = true;
+            self.sync_caret_timer(false);
+            self.mark_dirty();
         }
     }
 
-    pub fn open_bluetooth(&mut self) {
+    fn open_bluetooth(&mut self) {
         self.sheet = Some(ActiveSheet::new(
             SheetKind::Bluetooth(BluetoothSheetState::default()),
             0,
         ));
+        self.sync_caret_timer(false);
         self.poll_bluetooth_sheet();
-        self.dirty = true;
+        self.mark_dirty();
     }
 
     fn open_confirm(&mut self, question: &str, details: Vec<(String, bool)>, action_label: &str, color: &str, width: f32, action: ConfirmAction) {
@@ -1531,7 +2134,8 @@ impl Overlay {
             },
             500,
         ));
-        self.dirty = true;
+        self.sync_caret_timer(false);
+        self.mark_dirty();
     }
 
     fn open_message(&mut self, title: &str, text: &str) {
@@ -1542,7 +2146,8 @@ impl Overlay {
             },
             0,
         ));
-        self.dirty = true;
+        self.sync_caret_timer(false);
+        self.mark_dirty();
     }
 
     fn set_editing(&mut self, val: bool) {
@@ -1593,22 +2198,62 @@ impl Overlay {
                 }
                 let tw = ui_const::size(t.w);
                 let th = ui_const::size(t.h);
-                let sx = cx + (bx - bw * 0.5) * s;
-                let sy = cy + (by - panel_h * 0.5) * s;
+                let press_key = 1000u64 + idx as u64;
+                let press_scale = self
+                    .press_anims
+                    .get(&press_key)
+                    .map(|a| a.value())
+                    .unwrap_or(1.0);
+                let base_sx = cx + (bx - bw * 0.5) * s;
+                let base_sy = cy + (by - panel_h * 0.5) * s;
+                let tile_cx = base_sx + tw * s * 0.5;
+                let tile_cy = base_sy + th * s * 0.5;
+                let sc = s * press_scale;
+                let sx = tile_cx - tw * sc * 0.5;
+                let sy = tile_cy - th * sc * 0.5;
                 shapes.push(GlassShape {
                     x: sx * density,
                     y: sy * density,
-                    width: tw * s * density,
-                    height: th * s * density,
-                    radius: ui_const::corner(t.w, t.h) * s * density,
-                    bevel: ui_const::BEVEL * s * density,
+                    width: tw * sc * density,
+                    height: th * sc * density,
+                    radius: ui_const::corner(t.w, t.h) * sc * density,
+                    bevel: ui_const::BEVEL * sc * density,
                 });
             }
         }
         shapes
     }
 
-    pub fn render_frame(&mut self) {
+    /// Computes a conservative physical-pixel bounding box for the foreground UI blit pass
+    /// so GPU blending skips untouched desktop margins whenever no sheet/tooltip/drag is active.
+    fn compute_ui_bounds_px(&self, pop: f32, back_w: f32, back_h: f32) -> (f32, f32, f32, f32) {
+        if self.sheet.is_some()
+            || self.hovered_tooltip.is_some()
+            || self.dragging_tile.is_some()
+            || self.mixer_open
+        {
+            return (0.0, 0.0, back_w, back_h);
+        }
+        let density = self.dpi / 96.0;
+        let (left_unpopped, top_unpopped, bw, bh) = self.board_origin_dip();
+        let toolbar_h = if self.editing { 68.0 } else { 0.0 };
+        let panel_h = bh + toolbar_h;
+        let s = self.zoom * pop;
+        let cx = left_unpopped + bw * self.zoom * 0.5;
+        let cy = top_unpopped + panel_h * self.zoom * 0.5;
+        // Include generous margin for edit badges, jiggle rotation, and wide edit toolbar.
+        let extra_w = if self.editing { 180.0 } else { 24.0 };
+        let extra_h = if self.editing { 36.0 } else { 24.0 };
+        let half_w = (bw * 0.5 + extra_w) * s;
+        let half_h = (panel_h * 0.5 + extra_h) * s;
+        let x0 = ((cx - half_w) * density).floor().clamp(0.0, back_w);
+        let y0 = ((cy - half_h) * density).floor().clamp(0.0, back_h);
+        let x1 = ((cx + half_w) * density).ceil().clamp(x0, back_w);
+        let y1 = ((cy + half_h) * density).ceil().clamp(y0, back_h);
+        (x0, y0, (x1 - x0).max(1.0), (y1 - y0).max(1.0))
+    }
+
+    fn render_frame(&mut self) {
         if !self.visible {
             return;
         }
@@ -1616,7 +2261,7 @@ impl Overlay {
 
         // Check closing completion
         if self.closing && !self.fade_anim.active() {
-            self.finish_closing();
+            self.finish_closing_inner(true);
             return;
         }
 
@@ -1629,43 +2274,45 @@ impl Overlay {
             }
         }
 
-        let fresh = if self.capturing {
+        let mut fresh = false;
+        let mut need_reconfigure = false;
+        if self.capturing {
             if let Some(ref mut g) = self.gpu {
                 match g.capture(self.presented_last_frame && self.skip_unchanged) {
-                    Ok(f) => f,
+                    Ok(CaptureOutcome::Fresh) => fresh = true,
+                    Ok(CaptureOutcome::Unchanged) => {}
+                    Ok(CaptureOutcome::NeedsReconfigure) => need_reconfigure = true,
                     Err(e) => {
                         self.fail_live(&e);
-                        false
                     }
                 }
-            } else {
-                false
             }
-        } else {
-            false
-        };
+        }
+        if need_reconfigure {
+            let b = monitor_bounds_at_cursor();
+            self.reconfigure_display(b, None);
+            return;
+        }
 
         let amount = self.fade_anim.value();
         let pop = self.pop_anim.value();
         let any_anim = self.fade_anim.active()
             || self.pop_anim.active()
             || self.editing
-            || self.press_anims.values().any(|a| a.active())
-            || matches!(
-                self.sheet.as_ref().map(|s| &s.kind),
-                Some(SheetKind::Editor(e)) if e.focused_field.is_some()
-            );
+            || self.press_anims.values().any(|a| a.active());
 
         let shapes = self.collect_glass_shapes(pop);
         if self.skip_unchanged
             && !self.dirty
             && !fresh
             && !any_anim
-            && self.showing_live
             && (amount - self.drawn_amount).abs() < 1e-4
             && shapes == self.drawn_shapes
         {
             self.presented_last_frame = false;
+            if !self.showing_live && !self.closing {
+                self.set_vsync_active(false);
+            }
             return;
         }
 
@@ -1675,21 +2322,24 @@ impl Overlay {
         };
         let back_tex: ID3D11Texture2D = match unsafe { sc.GetBuffer(0) } {
             Ok(t) => t,
-            Err(_) => return,
+            Err(e) => {
+                if e.code() == DXGI_ERROR_DEVICE_REMOVED || e.code() == DXGI_ERROR_DEVICE_RESET {
+                    self.handle_device_lost();
+                }
+                return;
+            }
         };
 
         let density = self.dpi / 96.0;
+        let mut end_draw_err: Option<windows::core::Error> = None;
+
         if self.showing_live && self.ui_srv.is_some() && self.ui_d2d_target.is_some() {
             // Only re-render the foreground Direct2D UI layer when UI state/animations actually changed!
             let ui_needs_redraw = self.dirty
                 || self.ui_dirty
                 || self.editing
                 || self.press_anims.values().any(|a| a.active())
-                || (pop - self.ui_pop_drawn).abs() > 1e-4
-                || matches!(
-                    self.sheet.as_ref().map(|s| &s.kind),
-                    Some(SheetKind::Editor(e)) if e.focused_field.is_some()
-                );
+                || (pop - self.ui_pop_drawn).abs() > 1e-4;
             if ui_needs_redraw {
                 if let (Some(ref d2d), Some(ref target)) = (&self.d2d, &self.ui_d2d_target) {
                     unsafe {
@@ -1697,24 +2347,36 @@ impl Overlay {
                         d2d.dc.SetDpi(self.dpi, self.dpi);
                     }
                 }
-                self.draw_ui_onto_dc(1.0, pop, true);
+                if let Err(e) = self.draw_ui_onto_dc(1.0, pop, true) {
+                    end_draw_err = Some(e);
+                }
                 if let Some(ref d2d) = self.d2d {
                     unsafe {
                         d2d.dc.SetTarget(None);
                     }
                 }
-                self.ui_dirty = false;
-                self.ui_pop_drawn = pop;
+                if end_draw_err.is_none() {
+                    self.ui_dirty = false;
+                    self.ui_pop_drawn = pop;
+                }
             }
 
-            if let (Some(ref mut g), Some(ref dev), Some(ref ui_srv)) =
-                (&mut self.gpu, &self.d3d_device, &self.ui_srv)
-            {
-                let mut rtv: Option<ID3D11RenderTargetView> = None;
-                if unsafe { dev.CreateRenderTargetView(&back_tex, None, Some(&mut rtv)) }.is_ok() {
-                    if let Some(ref rtv) = rtv {
-                        g.compose_to(rtv, &shapes, density, amount);
-                        g.blit_ui(rtv, ui_srv, amount);
+            if end_draw_err.is_none() {
+                if let Some((gw, gh)) = self.gpu.as_ref().map(|g| (g.width as f32, g.height as f32))
+                {
+                    let (ux, uy, uw, uh) = self.compute_ui_bounds_px(pop, gw, gh);
+                    if let (Some(ref mut g), Some(ref dev), Some(ref ui_srv)) =
+                        (&mut self.gpu, &self.d3d_device, &self.ui_srv)
+                    {
+                        let mut rtv: Option<ID3D11RenderTargetView> = None;
+                        if unsafe { dev.CreateRenderTargetView(&back_tex, None, Some(&mut rtv)) }
+                            .is_ok()
+                        {
+                            if let Some(ref rtv) = rtv {
+                                g.compose_to(rtv, &shapes, density, amount, 20.0 / 255.0);
+                                g.blit_ui(rtv, ui_srv, ux, uy, uw, uh, amount);
+                            }
+                        }
                     }
                 }
             }
@@ -1732,7 +2394,9 @@ impl Overlay {
                 None => return,
             };
 
-            self.draw_ui_onto_dc(amount, pop, false);
+            if let Err(e) = self.draw_ui_onto_dc(amount, pop, false) {
+                end_draw_err = Some(e);
+            }
 
             if let Some(ref d2d) = self.d2d {
                 unsafe {
@@ -1744,10 +2408,27 @@ impl Overlay {
             drop(back_tex);
         }
 
-        if let Some(ref sc) = self.swap_chain {
-            unsafe {
-                let _ = sc.Present(1, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
+        if let Some(e) = end_draw_err {
+            if e.code() == D2DERR_RECREATE_TARGET
+                || e.code() == DXGI_ERROR_DEVICE_REMOVED
+                || e.code() == DXGI_ERROR_DEVICE_RESET
+            {
+                self.handle_device_lost();
             }
+            return;
+        }
+
+        let present_hr = if let Some(ref sc) = self.swap_chain {
+            unsafe { sc.Present(1, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0)) }
+        } else {
+            return;
+        };
+        if present_hr == DXGI_ERROR_DEVICE_REMOVED || present_hr == DXGI_ERROR_DEVICE_RESET {
+            self.handle_device_lost();
+            return;
+        }
+        if present_hr.is_err() {
+            return;
         }
 
         self.drawn_shapes = shapes;
@@ -1756,14 +2437,22 @@ impl Overlay {
         self.presented_last_frame = true;
         if self.showing_live {
             self.live_frames += 1;
+        } else if !any_anim && !self.closing {
+            // Still mode frame is completely settled: park VSync until input/timer wakes it.
+            self.set_vsync_active(false);
         }
     }
 
-    fn draw_ui_onto_dc(&mut self, alpha: f32, pop: f32, transparent_clear: bool) {
+    fn draw_ui_onto_dc(
+        &mut self,
+        alpha: f32,
+        pop: f32,
+        transparent_clear: bool,
+    ) -> Result<(), windows::core::Error> {
         // Temporarily take `d2d` out so we can pass `&mut d2d` while reading `self`!
         let mut d2d = match self.d2d.take() {
             Some(d) => d,
-            None => return,
+            None => return Ok(()),
         };
 
         self.hits.clear();
@@ -1814,10 +2503,12 @@ impl Overlay {
             }
         }
 
-        // Dim layer `#14000000`
-        if let Some(dim) = d2d.solid(color_with_alpha(parse_color(Some("#14000000"), "#000000"), alpha)) {
-            unsafe {
-                d2d.dc.FillRectangle(&full, &dim);
+        // Dim layer `#14000000` (in live mode this is already folded into the Background GPU shader!)
+        if !transparent_clear {
+            if let Some(dim) = d2d.solid(color_with_alpha(parse_color(Some("#14000000"), "#000000"), alpha)) {
+                unsafe {
+                    d2d.dc.FillRectangle(&full, &dim);
+                }
             }
         }
         self.hits.push(HitItem {
@@ -1847,10 +2538,9 @@ impl Overlay {
             }
         }
 
-        unsafe {
-            let _ = d2d.dc.EndDraw(None, None);
-        }
+        let res = unsafe { d2d.dc.EndDraw(None, None) };
         self.d2d = Some(d2d);
+        res
     }
 
     fn draw_tooltip(&self, d2d: &D2dRenderer, tip: &str, alpha: f32) {
@@ -2413,12 +3103,20 @@ impl Overlay {
         if let Some(ref bmp) = self.media_art_bmp {
             if d2d.push_rounded_clip(art, 10.0).is_some() {
                 unsafe {
+                    let sz = bmp.GetSize();
+                    let side = sz.width.min(sz.height).max(1.0);
+                    let src = D2D_RECT_F {
+                        left: (sz.width - side) * 0.5,
+                        top: (sz.height - side) * 0.5,
+                        right: (sz.width + side) * 0.5,
+                        bottom: (sz.height + side) * 0.5,
+                    };
                     d2d.dc.DrawBitmap(
                         bmp,
                         Some(&art),
                         alpha,
                         windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_LINEAR,
-                        None,
+                        Some(&src),
                         None,
                     );
                 }
@@ -3303,6 +4001,40 @@ impl Overlay {
         self.hits.iter().rev().find(|h| point_in_rect(pt, h.rect))
     }
 
+    fn queue_dialog(&mut self, dlg: PendingDialog) {
+        self.pending_dialog = Some(dlg);
+        unsafe {
+            let _ = PostMessageW(self.hwnd, WM_APP_DIALOG, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    fn on_capture_changed(&mut self) {
+        let mut changed = false;
+        if self.dragging_tile.take().is_some() {
+            changed = true;
+        }
+        if self.dragging_slider.take().is_some() {
+            changed = true;
+        }
+        if self.drag_sheet_text {
+            self.drag_sheet_text = false;
+            changed = true;
+        }
+        self.mouse_down_action = None;
+        if let Some(pk) = self.mouse_down_press_key.take() {
+            let cur = self.press_anims.get(&pk).map(|a| a.value()).unwrap_or(1.0);
+            self.press_anims.insert(pk, ScalarAnim::new(cur, 1.0, 140, 0.4));
+            changed = true;
+        }
+        if let Some(ref mut sheet) = self.sheet {
+            sheet.mouse_down_action = None;
+            sheet.mouse_down_outside = false;
+        }
+        if changed {
+            self.mark_dirty();
+        }
+    }
+
     fn on_mouse_move(&mut self, pt: (f32, f32)) {
         self.mouse = pt;
 
@@ -3312,7 +4044,7 @@ impl Overlay {
             let s = self.zoom;
             let cur_board = ((pt.0 - left) / s, (pt.1 - top) / s);
             self.dragging_tile = Some((idx, start_board, (cur_board.0 - start_board.0, cur_board.1 - start_board.1)));
-            self.dirty = true;
+            self.mark_dirty();
             return;
         }
 
@@ -3324,26 +4056,47 @@ impl Overlay {
 
         // Active text selection drag in sheet editor
         if self.drag_sheet_text {
+            let mut moved = false;
             if let (Some(ref mut sheet), Some(ref d2d)) = (&mut self.sheet, &self.d2d) {
                 if let SheetKind::Editor(ref mut ed) = sheet.kind {
                     if let Some(tb) = ed.active_box_mut() {
-                        tb.caret = tb.hit_test_x(d2d, pt.0);
-                        self.dirty = true;
+                        let next = tb.hit_test_x(d2d, pt.0);
+                        if next != tb.caret {
+                            tb.caret = next;
+                            moved = true;
+                        }
                     }
                 }
+            }
+            if moved {
+                self.mark_dirty();
             }
             return;
         }
 
-        // Hover tooltip & cursor
+        // Hover tooltip, cursor & hit index (only mark dirty when hover state actually changes or tooltip moves!)
         let mut tip = None;
         let mut cursor = 0u8;
+        let mut hit_idx = None;
         if let Some(ref sheet) = self.sheet {
-            if let Some(h) = sheet.hits.iter().rev().find(|h| point_in_rect(pt, h.rect)) {
+            if let Some((idx, h)) = sheet
+                .hits
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, h)| point_in_rect(pt, h.rect))
+            {
                 tip = h.tooltip.clone();
                 cursor = 1;
+                hit_idx = Some(idx);
             }
-        } else if let Some(h) = self.hit_test_board(pt) {
+        } else if let Some((idx, h)) = self
+            .hits
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, h)| point_in_rect(pt, h.rect))
+        {
             tip = h.tooltip.clone();
             cursor = if h.cursor_move {
                 2
@@ -3352,44 +4105,72 @@ impl Overlay {
             } else {
                 0
             };
+            hit_idx = Some(idx);
         }
-        if tip != self.hovered_tooltip || cursor != self.hovered_cursor {
+        let had_tip = self.hovered_tooltip.is_some();
+        let has_tip = tip.is_some();
+        let hover_changed =
+            tip != self.hovered_tooltip || cursor != self.hovered_cursor || hit_idx != self.hovered_hit_idx;
+        if hover_changed {
             self.hovered_tooltip = tip;
             self.hovered_cursor = cursor;
+            self.hovered_hit_idx = hit_idx;
+            self.mark_dirty();
+        } else if had_tip || has_tip {
+            // Tooltip follows the cursor position.
+            self.mark_dirty();
         }
-        self.dirty = true;
     }
 
     fn on_lbutton_down(&mut self, pt: (f32, f32)) {
         self.mouse = pt;
         // Modal sheet intercepts all clicks
-        if let Some(ref mut sheet) = self.sheet {
-            let in_card = point_in_rect(pt, sheet.card_rect);
-            if !in_card {
-                return;
-            }
-            let hit = sheet
-                .hits
-                .iter()
-                .rev()
-                .find(|h| point_in_rect(pt, h.rect))
-                .map(|h| h.action.clone());
-            if let Some(SheetClickAction::EditorFocusField(fi)) = hit {
-                if let (SheetKind::Editor(ref mut ed), Some(ref d2d)) = (&mut sheet.kind, &self.d2d) {
-                    ed.focus_field(Some(fi));
-                    if let Some(tb) = ed.active_box_mut() {
-                        let pos = tb.hit_test_x(d2d, pt.0);
-                        tb.caret = pos;
-                        tb.anchor = pos;
-                        tb.blink_epoch = Instant::now();
-                        self.drag_sheet_text = true;
+        if self.sheet.is_some() {
+            let mut focused_editor = false;
+            let mut start_text_drag = false;
+            if let Some(ref mut sheet) = self.sheet {
+                let in_card = point_in_rect(pt, sheet.card_rect);
+                sheet.mouse_down_outside = !in_card;
+                sheet.mouse_down_action = None;
+                if !in_card {
+                    if let SheetKind::Editor(ref mut ed) = sheet.kind {
+                        ed.focus_field(None);
                     }
-                    self.dirty = true;
+                    self.sync_caret_timer(false);
+                    self.mark_dirty();
+                    return;
                 }
-            } else if let SheetKind::Editor(ref mut ed) = sheet.kind {
-                ed.focus_field(None);
-                self.dirty = true;
+                let hit = sheet
+                    .hits
+                    .iter()
+                    .rev()
+                    .find(|h| point_in_rect(pt, h.rect))
+                    .map(|h| h.action.clone());
+                sheet.mouse_down_action = hit.clone();
+                if let Some(SheetClickAction::EditorFocusField(fi)) = hit {
+                    if let (SheetKind::Editor(ref mut ed), Some(ref d2d)) = (&mut sheet.kind, &self.d2d) {
+                        ed.focus_field(Some(fi));
+                        focused_editor = true;
+                        if let Some(tb) = ed.active_box_mut() {
+                            let pos = tb.hit_test_x(d2d, pt.0);
+                            tb.caret = pos;
+                            tb.anchor = pos;
+                            tb.blink_epoch = Instant::now();
+                            start_text_drag = true;
+                        }
+                    }
+                } else if let SheetKind::Editor(ref mut ed) = sheet.kind {
+                    ed.focus_field(None);
+                }
             }
+            if start_text_drag {
+                self.drag_sheet_text = true;
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+            }
+            self.sync_caret_timer(focused_editor);
+            self.mark_dirty();
             return;
         }
 
@@ -3402,7 +4183,7 @@ impl Overlay {
         if let Some(pk) = press_key {
             self.press_anims.insert(pk, ScalarAnim::new(1.0, 0.92, 140, 0.4));
             self.mouse_down_press_key = Some(pk);
-            self.dirty = true;
+            self.mark_dirty();
         }
 
         match action {
@@ -3412,7 +4193,7 @@ impl Overlay {
                 let start_board = ((pt.0 - left) / s, (pt.1 - top) / s);
                 self.dragging_tile = Some((idx, start_board, (0.0, 0.0)));
                 unsafe { SetCapture(self.hwnd); }
-                self.dirty = true;
+                self.mark_dirty();
             }
             HitAction::Slider { tile_idx, rect, .. } => {
                 self.dragging_slider = Some((false, tile_idx, rect));
@@ -3432,12 +4213,23 @@ impl Overlay {
 
     fn on_lbutton_up(&mut self, pt: (f32, f32)) {
         self.mouse = pt;
-        self.drag_sheet_text = false;
+        if self.drag_sheet_text {
+            self.drag_sheet_text = false;
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            if let Some(ref mut sheet) = self.sheet {
+                sheet.mouse_down_action = None;
+                sheet.mouse_down_outside = false;
+            }
+            self.mark_dirty();
+            return;
+        }
 
         if let Some(pk) = self.mouse_down_press_key.take() {
             let cur = self.press_anims.get(&pk).map(|a| a.value()).unwrap_or(1.0);
             self.press_anims.insert(pk, ScalarAnim::new(cur, 1.0, 140, 0.4));
-            self.dirty = true;
+            self.mark_dirty();
         }
 
         if let Some((idx, _, delta)) = self.dragging_tile.take() {
@@ -3459,28 +4251,41 @@ impl Overlay {
             if is_mixer {
                 self.refresh_mixer();
             }
-            self.dirty = true;
+            self.mark_dirty();
             return;
         }
 
-        // Modal sheet clicks
-        if let Some(ref sheet) = self.sheet {
-            let ready = sheet.is_ready();
-            let in_card = point_in_rect(pt, sheet.card_rect);
+        // Modal sheet clicks: require mouse-down and mouse-up target to match!
+        if self.sheet.is_some() {
+            let (ready, in_card, down_outside, down_act, up_act) = {
+                let sheet = self.sheet.as_mut().unwrap();
+                let ready = sheet.is_ready();
+                let in_card = point_in_rect(pt, sheet.card_rect);
+                let down_outside = sheet.mouse_down_outside;
+                let down_act = sheet.mouse_down_action.take();
+                sheet.mouse_down_outside = false;
+                let up_act = if in_card {
+                    sheet
+                        .hits
+                        .iter()
+                        .rev()
+                        .find(|h| point_in_rect(pt, h.rect))
+                        .map(|h| h.action.clone())
+                } else {
+                    None
+                };
+                (ready, in_card, down_outside, down_act, up_act)
+            };
             if !in_card {
-                if ready {
+                if ready && down_outside {
                     self.close_sheet();
                 }
                 return;
             }
-            let hit = sheet
-                .hits
-                .iter()
-                .rev()
-                .find(|h| point_in_rect(pt, h.rect))
-                .map(|h| h.action.clone());
-            if let Some(act) = hit {
-                self.handle_sheet_action(act, ready);
+            if let (Some(d), Some(u)) = (down_act, up_act) {
+                if d == u {
+                    self.handle_sheet_action(u, ready);
+                }
             }
             return;
         }
@@ -3488,7 +4293,7 @@ impl Overlay {
         let down = self.mouse_down_action.take();
         let up = self.hit_test_board(pt).map(|h| h.action.clone());
         if let (Some(d), Some(u)) = (down, up) {
-            if std::mem::discriminant(&d) == std::mem::discriminant(&u) {
+            if d.same_target(&u) {
                 self.handle_board_action(u);
             }
         }
@@ -3510,14 +4315,14 @@ impl Overlay {
                 if ed.is_custom && point_in_rect(pt, ed.icon_viewport) && ed.icon_content_h > (ed.icon_viewport.bottom - ed.icon_viewport.top) {
                     let max_s = (ed.icon_content_h - (ed.icon_viewport.bottom - ed.icon_viewport.top)).max(0.0);
                     ed.icon_scroll = (ed.icon_scroll - sign * 48.0).clamp(0.0, max_s);
-                    self.dirty = true;
+                    self.mark_dirty();
                     return;
                 }
             }
             let view_h = sheet.viewport_rect.bottom - sheet.viewport_rect.top;
             let max_s = (sheet.content_h - view_h).max(0.0);
             sheet.scroll_y = (sheet.scroll_y - sign * 48.0).clamp(0.0, max_s);
-            self.dirty = true;
+            self.mark_dirty();
             return;
         }
 
@@ -3534,7 +4339,7 @@ impl Overlay {
                         self.brightness_touched = true;
                         self.brightness_level = (self.brightness_level + sign as f64 * 0.04).clamp(0.0, 1.0);
                         Brightness::set(self.monitor_point.0, self.monitor_point.1, self.brightness_level);
-                        self.dirty = true;
+                        self.mark_dirty();
                     }
                 } else if let Some(v) = self.vol_level {
                     let base = if self.vol_muted { 0.0 } else { v };
@@ -3544,7 +4349,7 @@ impl Overlay {
                     if next > 0.0 {
                         self.vol_muted = false;
                     }
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
             }
             HitAction::MixerSlider { strip_idx, .. } => {
@@ -3562,7 +4367,7 @@ impl Overlay {
                             app.set_level(next);
                         }
                     }
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
             }
             _ => {}
@@ -3611,7 +4416,7 @@ impl Overlay {
                 }
             }
         }
-        self.dirty = true;
+        self.mark_dirty();
     }
 
     fn handle_board_action(&mut self, action: HitAction) {
@@ -3718,10 +4523,11 @@ impl Overlay {
                 let turn_on = self.radios.all_off;
                 let tx = self.bg_tx.clone();
                 let hwnd_raw = self.hwnd.0 as isize;
+                let epoch = self.opening_epoch;
                 std::thread::spawn(move || {
                     Radios::set_kind_sync(None, turn_on);
                     let snap = Radios::snapshot_sync();
-                    let _ = tx.send(BgEvent::Radios(snap));
+                    let _ = tx.send(BgEvent::Radios { epoch, snap });
                     post_bg(hwnd_raw);
                 });
             }
@@ -3734,10 +4540,11 @@ impl Overlay {
                 let turn_on = !self.radios.wifi_on;
                 let tx = self.bg_tx.clone();
                 let hwnd_raw = self.hwnd.0 as isize;
+                let epoch = self.opening_epoch;
                 std::thread::spawn(move || {
                     Radios::set_kind_sync(Some(RadioKind::WiFi), turn_on);
                     let snap = Radios::snapshot_sync();
-                    let _ = tx.send(BgEvent::Radios(snap));
+                    let _ = tx.send(BgEvent::Radios { epoch, snap });
                     post_bg(hwnd_raw);
                 });
             }
@@ -3750,10 +4557,11 @@ impl Overlay {
                 let turn_on = !self.radios.bt_on;
                 let tx = self.bg_tx.clone();
                 let hwnd_raw = self.hwnd.0 as isize;
+                let epoch = self.opening_epoch;
                 std::thread::spawn(move || {
                     Radios::set_kind_sync(Some(RadioKind::Bluetooth), turn_on);
                     let snap = Radios::snapshot_sync();
-                    let _ = tx.send(BgEvent::Radios(snap));
+                    let _ = tx.send(BgEvent::Radios { epoch, snap });
                     post_bg(hwnd_raw);
                 });
             }
@@ -3767,10 +4575,11 @@ impl Overlay {
                 let tx = self.bg_tx.clone();
                 let hwnd_raw = self.hwnd.0 as isize;
                 let key = self.media_art_key.clone();
+                let epoch = self.opening_epoch;
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(350));
                     let snap = Media::snapshot_sync(&key);
-                    let _ = tx.send(BgEvent::Media(snap));
+                    let _ = tx.send(BgEvent::Media { epoch, snap });
                     post_bg(hwnd_raw);
                 });
             }
@@ -3822,55 +4631,15 @@ impl Overlay {
                 self.config.save();
                 self.rebuild();
             }
-            HitAction::ToolbarImport => {
-                self.busy = true;
-                let picked = open_file_dialog(self.hwnd, &[("Control Centre layout", "*.json")], true);
-                self.busy = false;
-                if let Some(path) = picked {
-                    match LayoutFile::read(&path) {
-                        Ok(tiles) => {
-                            let details = make_import_confirm_details(&tiles);
-                            self.open_confirm(
-                                "Import this layout?",
-                                details,
-                                "Import",
-                                "#0A84FF",
-                                480.0,
-                                ConfirmAction::ImportLayout(tiles),
-                            );
-                        }
-                        Err(e) => self.open_message("Couldn't import", &e.to_string()),
-                    }
-                }
-            }
-            HitAction::ToolbarExport => {
-                self.busy = true;
-                let picked = save_file_dialog(
-                    self.hwnd,
-                    &[("Control Centre layout", "*.json")],
-                    "Control Centre layout.json",
-                );
-                self.busy = false;
-                if let Some(path) = picked {
-                    match LayoutFile::write(&path, &self.config.tiles) {
-                        Ok(()) => {
-                            let has_custom = self.config.tiles.iter().any(|t| t.tile_type == "custom");
-                            let msg = if has_custom {
-                                "The file includes what your own buttons open. Check there is nothing private in them before you share it."
-                            } else {
-                                "Use Import on another PC to load it."
-                            };
-                            self.open_message("Layout exported", msg);
-                        }
-                        Err(e) => self.open_message("Couldn't export", &e.to_string()),
-                    }
-                }
-            }
+            HitAction::ToolbarImport => self.queue_dialog(PendingDialog::ImportLayout),
+            HitAction::ToolbarExport => self.queue_dialog(PendingDialog::ExportLayout),
             HitAction::ToolbarDone => self.set_editing(false),
             HitAction::MixerOutputChip(id, is_def) => {
                 if !is_def {
                     Audio::set_output(&id);
-                    self.rebuild_mixer(Audio::outputs(), Audio::apps());
+                    let outputs = Audio::outputs();
+                    let apps = Audio::apps_for_outputs(&outputs);
+                    self.rebuild_mixer(outputs, apps);
                 }
             }
             HitAction::MixerMute(strip_idx) => {
@@ -3888,7 +4657,7 @@ impl Overlay {
             HitAction::MixerRouteOpen(ai) => {
                 self.mixer_choosing_app = Some(ai);
                 self.mixer_lenses.clear();
-                self.dirty = true;
+                self.mark_dirty();
             }
             HitAction::MixerRoutePick(dev_id) => {
                 if let Some(ai) = self.mixer_choosing_app {
@@ -3896,10 +4665,14 @@ impl Overlay {
                         Audio::route(app, dev_id.as_deref());
                     }
                 }
-                self.rebuild_mixer(Audio::outputs(), Audio::apps());
+                let outputs = Audio::outputs();
+                let apps = Audio::apps_for_outputs(&outputs);
+                self.rebuild_mixer(outputs, apps);
             }
             HitAction::MixerRouteBack => {
-                self.rebuild_mixer(Audio::outputs(), Audio::apps());
+                let outputs = Audio::outputs();
+                let apps = Audio::apps_for_outputs(&outputs);
+                self.rebuild_mixer(outputs, apps);
             }
             HitAction::MixerDone => self.close_mixer(),
             HitAction::Slider { .. } | HitAction::MixerSlider { .. } | HitAction::EditDrag(_) => {}
@@ -3959,7 +4732,7 @@ impl Overlay {
                 }
                 if !Layout::find_free(&self.config.tiles, &mut tile) {
                     self.sheet = Some(ActiveSheet::new(SheetKind::NoRoom, 0));
-                    self.dirty = true;
+                    self.mark_dirty();
                     return;
                 }
                 self.config.tiles.push(tile);
@@ -3971,36 +4744,12 @@ impl Overlay {
                     self.open_tile_options(new_idx);
                 }
             }
-            SheetClickAction::EditorBrowse => {
-                self.busy = true;
-                let picked = open_file_dialog(
-                    self.hwnd,
-                    &[("Apps and shortcuts", "*.exe;*.lnk;*.url;*.bat"), ("All files", "*.*")],
-                    false,
-                );
-                self.busy = false;
-                if let (Some(path), Some(ref mut sheet)) = (picked, &mut self.sheet) {
-                    if let SheetKind::Editor(ref mut ed) = sheet.kind {
-                        let s = path.to_string_lossy().to_string();
-                        ed.target.text = s;
-                        ed.target.caret = ed.target.text.len();
-                        ed.target.anchor = ed.target.caret;
-                        if ed.label.text.is_empty() || ed.label.text == "My button" {
-                            if let Some(stem) = path.file_stem().and_then(|x| x.to_str()) {
-                                ed.label.text = stem.to_string();
-                                ed.label.caret = ed.label.text.len();
-                                ed.label.anchor = ed.label.caret;
-                            }
-                        }
-                        self.dirty = true;
-                    }
-                }
-            }
+            SheetClickAction::EditorBrowse => self.queue_dialog(PendingDialog::EditorBrowse),
             SheetClickAction::EditorTogglePages => {
                 if let Some(ref mut sheet) = self.sheet {
                     if let SheetKind::Editor(ref mut ed) = sheet.kind {
                         ed.pages_open = !ed.pages_open;
-                        self.dirty = true;
+                        self.mark_dirty();
                     }
                 }
             }
@@ -4018,7 +4767,7 @@ impl Overlay {
                         ed.args.anchor = ed.args.caret;
                         ed.glyph = Some(page.3.to_string());
                         ed.pages_open = false;
-                        self.dirty = true;
+                        self.mark_dirty();
                     }
                 }
             }
@@ -4026,7 +4775,7 @@ impl Overlay {
                 if let Some(ref mut sheet) = self.sheet {
                     if let SheetKind::Editor(ref mut ed) = sheet.kind {
                         ed.glyph = Some(g);
-                        self.dirty = true;
+                        self.mark_dirty();
                     }
                 }
             }
@@ -4034,7 +4783,7 @@ impl Overlay {
                 if let Some(ref mut sheet) = self.sheet {
                     if let SheetKind::Editor(ref mut ed) = sheet.kind {
                         ed.show_all_icons();
-                        self.dirty = true;
+                        self.mark_dirty();
                     }
                 }
             }
@@ -4042,11 +4791,12 @@ impl Overlay {
                 if let Some(ref mut sheet) = self.sheet {
                     if let SheetKind::Editor(ref mut ed) = sheet.kind {
                         ed.color = c;
-                        self.dirty = true;
+                        self.mark_dirty();
                     }
                 }
             }
             SheetClickAction::EditorSave => {
+                self.sync_caret_timer(false);
                 if let Some(ActiveSheet { kind: SheetKind::Editor(ed), .. }) = self.sheet.take() {
                     if let Some(tile) = self.config.tiles.get_mut(ed.tile_index) {
                         tile.color = ed.color;
@@ -4072,12 +4822,13 @@ impl Overlay {
                 let container = dev.container;
                 let tx = self.bg_tx.clone();
                 let hwnd_raw = self.hwnd.0 as isize;
+                let epoch = self.opening_epoch;
                 std::thread::spawn(move || {
                     let ok = BluetoothDevices::set_sync(dev, connect);
-                    let _ = tx.send(BgEvent::BluetoothSetResult { container, ok });
+                    let _ = tx.send(BgEvent::BluetoothSetResult { epoch, container, ok });
                     post_bg(hwnd_raw);
                 });
-                self.dirty = true;
+                self.mark_dirty();
             }
             SheetClickAction::BluetoothSettings => {
                 self.dismiss();
@@ -4100,8 +4851,13 @@ impl Overlay {
             return;
         }
         let ctrl = unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+        let alt = unsafe { (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 };
         let shift = unsafe { (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
+        let shortcut_ctrl = ctrl && !alt; // Avoid treating AltGr as Ctrl on European keyboards.
 
+        let hwnd = self.hwnd;
+        let mut mark = false;
+        let mut caret_on = None;
         if let Some(ref mut sheet) = self.sheet {
             if let SheetKind::Editor(ref mut ed) = sheet.kind {
                 if ed.is_custom && vk == VK_TAB.0 as u32 {
@@ -4110,26 +4866,35 @@ impl Overlay {
                         Some(f) => Some(if shift { (f + 2) % 3 } else { (f + 1) % 3 }),
                     };
                     ed.focus_field(next);
-                    self.dirty = true;
-                    return;
-                }
-                if let Some(tb) = ed.active_box_mut() {
-                    if tb.on_keydown(vk, ctrl, shift) {
-                        self.dirty = true;
+                    caret_on = Some(next.is_some());
+                    mark = true;
+                } else if let Some(tb) = ed.active_box_mut() {
+                    if tb.on_keydown(hwnd, vk, shortcut_ctrl, shift) {
+                        mark = true;
                     }
                 }
             }
         }
+        if let Some(on) = caret_on {
+            self.sync_caret_timer(on);
+        }
+        if mark {
+            self.mark_dirty();
+        }
     }
 
     fn on_char(&mut self, ch: char) {
+        let mut mark = false;
         if let Some(ref mut sheet) = self.sheet {
             if let SheetKind::Editor(ref mut ed) = sheet.kind {
                 if let Some(tb) = ed.active_box_mut() {
                     tb.on_char(ch);
-                    self.dirty = true;
+                    mark = true;
                 }
             }
+        }
+        if mark {
+            self.mark_dirty();
         }
     }
 
@@ -4205,6 +4970,8 @@ impl Overlay {
                 self.plain_bmp = d2d.create_bitmap_bgra(width, height, &wall);
             }
 
+            self.visible = true;
+            self.opening_epoch += 1;
             self.refresh_sync_tiles();
             self.poll_async_tiles(true);
             self.rebuild();
@@ -4231,7 +4998,8 @@ impl Overlay {
             self.refresh_sync_tiles();
             self.rebuild();
 
-            self.draw_ui_onto_dc(1.0, 1.0, false);
+            let _ = self.draw_ui_onto_dc(1.0, 1.0, false);
+            self.visible = false;
 
             // Read back texture to PNG
             let mut sdesc = desc;
@@ -4260,17 +5028,120 @@ impl Overlay {
 
     // ---- Win32 WndProc -----------------------------------------------------
 
+    fn run_deferred_dialog(cell: &RefCell<OverlayInner>, hwnd: HWND) {
+        let dlg = {
+            let Ok(mut this) = cell.try_borrow_mut() else {
+                return;
+            };
+            let Some(d) = this.pending_dialog.take() else {
+                return;
+            };
+            this.busy = true;
+            d
+        };
+
+        // Run native modal file dialog with RefCell borrow completely released!
+        match dlg {
+            PendingDialog::ImportLayout => {
+                let picked = open_file_dialog(hwnd, &[("Control Centre layout", "*.json")], true);
+                if let Ok(mut this) = cell.try_borrow_mut() {
+                    this.busy = false;
+                    if let Some(path) = picked {
+                        match LayoutFile::read(&path) {
+                            Ok(tiles) => {
+                                let details = make_import_confirm_details(&tiles);
+                                this.open_confirm(
+                                    "Import this layout?",
+                                    details,
+                                    "Import",
+                                    "#0A84FF",
+                                    480.0,
+                                    ConfirmAction::ImportLayout(tiles),
+                                );
+                            }
+                            Err(e) => this.open_message("Couldn't import", &e.to_string()),
+                        }
+                    }
+                }
+            }
+            PendingDialog::ExportLayout => {
+                let picked = save_file_dialog(
+                    hwnd,
+                    &[("Control Centre layout", "*.json")],
+                    "Control Centre layout.json",
+                );
+                if let Ok(mut this) = cell.try_borrow_mut() {
+                    this.busy = false;
+                    if let Some(path) = picked {
+                        match LayoutFile::write(&path, &this.config.tiles) {
+                            Ok(()) => {
+                                let has_custom =
+                                    this.config.tiles.iter().any(|t| t.tile_type == "custom");
+                                let msg = if has_custom {
+                                    "The file includes what your own buttons open. Check there is nothing private in them before you share it."
+                                } else {
+                                    "Use Import on another PC to load it."
+                                };
+                                this.open_message("Layout exported", msg);
+                            }
+                            Err(e) => this.open_message("Couldn't export", &e.to_string()),
+                        }
+                    }
+                }
+            }
+            PendingDialog::EditorBrowse => {
+                let picked = open_file_dialog(
+                    hwnd,
+                    &[
+                        ("Apps and shortcuts", "*.exe;*.lnk;*.url;*.bat"),
+                        ("All files", "*.*"),
+                    ],
+                    false,
+                );
+                if let Ok(mut this) = cell.try_borrow_mut() {
+                    this.busy = false;
+                    let mut updated = false;
+                    if let (Some(path), Some(ref mut sheet)) = (picked, &mut this.sheet) {
+                        if let SheetKind::Editor(ref mut ed) = sheet.kind {
+                            let s = path.to_string_lossy().to_string();
+                            ed.target.text = s;
+                            ed.target.caret = ed.target.text.len();
+                            ed.target.anchor = ed.target.caret;
+                            if ed.label.text.is_empty() || ed.label.text == "My button" {
+                                if let Some(stem) = path.file_stem().and_then(|x| x.to_str()) {
+                                    ed.label.text = stem.to_string();
+                                    ed.label.caret = ed.label.text.len();
+                                    ed.label.anchor = ed.label.caret;
+                                }
+                            }
+                            updated = true;
+                        }
+                    }
+                    if updated {
+                        this.mark_dirty();
+                    }
+                }
+            }
+        }
+    }
+
     unsafe extern "system" fn wndproc(
         hwnd: HWND,
         msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Overlay;
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<OverlayInner>;
         if ptr.is_null() {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
-        let this = &mut *ptr;
+        if msg == WM_APP_DIALOG {
+            Self::run_deferred_dialog(&*ptr, hwnd);
+            return LRESULT(0);
+        }
+        let Ok(mut this) = (*ptr).try_borrow_mut() else {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        };
         match msg {
             WM_APP_VSYNC => {
                 this.vsync_pending.store(false, Ordering::Release);
@@ -4285,21 +5156,25 @@ impl Overlay {
                         this.refresh_sync_tiles();
                         this.poll_async_tiles(false);
                     }
-                    this.render_frame();
+                } else if wparam.0 == TIMER_CARET {
+                    if this.visible {
+                        this.mark_dirty();
+                    }
+                } else if wparam.0 == TIMER_IDLE_TRIM {
+                    let _ = KillTimer(hwnd, TIMER_IDLE_TRIM);
+                    if !this.visible {
+                        trim_process_memory();
+                    }
                 }
                 LRESULT(0)
             }
             WM_APP_BG => {
                 this.drain_bg_events();
-                if this.visible {
-                    this.render_frame();
-                }
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
                 let pt = this.dip_from_lparam(lparam);
                 this.on_mouse_move(pt);
-                this.render_frame();
                 LRESULT(0)
             }
             WM_SETCURSOR => {
@@ -4316,19 +5191,20 @@ impl Overlay {
             WM_LBUTTONDOWN => {
                 let pt = this.dip_from_lparam(lparam);
                 this.on_lbutton_down(pt);
-                this.render_frame();
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
                 let pt = this.dip_from_lparam(lparam);
                 this.on_lbutton_up(pt);
-                this.render_frame();
                 LRESULT(0)
             }
             WM_RBUTTONUP => {
                 let pt = this.dip_from_lparam(lparam);
                 this.on_rbutton_up(pt);
-                this.render_frame();
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                this.on_capture_changed();
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {
@@ -4342,18 +5218,35 @@ impl Overlay {
                 );
                 let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
                 this.on_mouse_wheel(pt, delta);
-                this.render_frame();
                 LRESULT(0)
             }
             WM_KEYDOWN => {
                 this.on_keydown(wparam.0 as u32);
-                this.render_frame();
                 LRESULT(0)
             }
             WM_CHAR => {
                 if let Some(ch) = char::from_u32(wparam.0 as u32) {
                     this.on_char(ch);
-                    this.render_frame();
+                }
+                LRESULT(0)
+            }
+            WM_DISPLAYCHANGE => {
+                if this.visible {
+                    let b = monitor_bounds_at_point(this.monitor_point);
+                    this.reconfigure_display(b, None);
+                }
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                if this.visible {
+                    let new_dpi = (wparam.0 & 0xFFFF) as u32 as f32;
+                    let suggested = lparam.0 as *const RECT;
+                    let b = if !suggested.is_null() {
+                        *suggested
+                    } else {
+                        monitor_bounds_at_point(this.monitor_point)
+                    };
+                    this.reconfigure_display(b, if new_dpi > 0.0 { Some(new_dpi) } else { None });
                 }
                 LRESULT(0)
             }
@@ -4368,14 +5261,18 @@ impl Overlay {
                     this.lost_focus_at = Some(Instant::now());
                     this.dismiss();
                 }
-                LRESULT(0)
+                drop(this);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_CLOSE => {
                 // Alt+F4 must not destroy the overlay window: hide it instead.
                 this.dismiss();
                 LRESULT(0)
             }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            _ => {
+                drop(this);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
         }
     }
 }
@@ -4398,11 +5295,9 @@ fn point_in_rect(pt: (f32, f32), r: D2D_RECT_F) -> bool {
     pt.0 >= r.left && pt.0 <= r.right && pt.1 >= r.top && pt.1 <= r.bottom
 }
 
-pub fn monitor_bounds_at_cursor() -> RECT {
+pub fn monitor_bounds_at_point(point: (i32, i32)) -> RECT {
     unsafe {
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let hmon = MonitorFromPoint(POINT { x: point.0, y: point.1 }, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -4412,6 +5307,14 @@ pub fn monitor_bounds_at_cursor() -> RECT {
         } else {
             RECT { left: 0, top: 0, right: 1920, bottom: 1080 }
         }
+    }
+}
+
+pub fn monitor_bounds_at_cursor() -> RECT {
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        monitor_bounds_at_point((pt.x, pt.y))
     }
 }
 
@@ -4442,27 +5345,42 @@ pub fn rect_middle(r: RECT) -> (i32, i32) {
 pub fn capture_screen_bgra(b: RECT) -> Vec<u8> {
     let w = (b.right - b.left).max(1) as i32;
     let h = (b.bottom - b.top).max(1) as i32;
-    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    let byte_len = (w as usize) * (h as usize) * 4;
+    let mut pixels = vec![0u8; byte_len];
     unsafe {
         let screen_dc = GetDC(None);
         let mem_dc = CreateCompatibleDC(screen_dc);
-        let hbmp = CreateCompatibleBitmap(screen_dc, w, h);
-        let old = SelectObject(mem_dc, hbmp);
-        let ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, b.left, b.top, SRCCOPY).is_ok();
-        if ok {
-            let mut bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h, // top-down
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
                 ..Default::default()
-            };
-            GetDIBits(mem_dc, hbmp, 0, h as u32, Some(pixels.as_mut_ptr() as _), &mut bmi, DIB_RGB_COLORS);
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let ok = if let Ok(hbmp) =
+            CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+        {
+            let old = SelectObject(mem_dc, hbmp);
+            let blt_ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, b.left, b.top, SRCCOPY).is_ok();
+            SelectObject(mem_dc, old);
+            if blt_ok && !bits.is_null() {
+                std::ptr::copy_nonoverlapping(bits as *const u8, pixels.as_mut_ptr(), byte_len);
+            }
+            let _ = DeleteObject(hbmp);
+            blt_ok && !bits.is_null()
+        } else {
+            false
+        };
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen_dc);
+
+        if ok {
             for p in pixels.chunks_exact_mut(4) {
                 p[3] = 255;
             }
@@ -4474,10 +5392,6 @@ pub fn capture_screen_bgra(b: RECT) -> Vec<u8> {
                 p[3] = 255;
             }
         }
-        SelectObject(mem_dc, old);
-        let _ = DeleteObject(hbmp);
-        let _ = DeleteDC(mem_dc);
-        let _ = ReleaseDC(None, screen_dc);
     }
     pixels
 }

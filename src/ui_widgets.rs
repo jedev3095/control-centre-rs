@@ -2,7 +2,7 @@ use crate::d2d::{color_with_alpha, parse_color, D2dRenderer, W_NORMAL};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{HGLOBAL, HWND};
+use windows::Win32::Foundation::{GlobalFree, HGLOBAL, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -10,7 +10,9 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NODEREFERENCELINKS,
     OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
@@ -153,7 +155,7 @@ impl TextBoxState {
         self.insert_str(ch.encode_utf8(&mut buf));
     }
 
-    pub fn on_keydown(&mut self, vk: u32, ctrl: bool, shift: bool) -> bool {
+    pub fn on_keydown(&mut self, owner: HWND, vk: u32, ctrl: bool, shift: bool) -> bool {
         self.blink_epoch = Instant::now();
         match vk {
             0x25 => {
@@ -228,7 +230,7 @@ impl TextBoxState {
                 // Ctrl+C
                 let (a, b) = self.sel_range();
                 if a != b {
-                    set_clipboard_text(&self.text[a..b]);
+                    set_clipboard_text(owner, &self.text[a..b]);
                 }
                 true
             }
@@ -236,14 +238,14 @@ impl TextBoxState {
                 // Ctrl+X
                 let (a, b) = self.sel_range();
                 if a != b {
-                    set_clipboard_text(&self.text[a..b]);
+                    set_clipboard_text(owner, &self.text[a..b]);
                     self.delete_selection();
                 }
                 true
             }
             0x56 if ctrl => {
                 // Ctrl+V
-                if let Some(clip) = get_clipboard_text() {
+                if let Some(clip) = get_clipboard_text(owner) {
                     self.insert_str(&clip);
                 }
                 true
@@ -411,11 +413,11 @@ fn utf16_offset_to_utf8(s: &str, u16_off: usize) -> usize {
     s.len()
 }
 
-fn set_clipboard_text(text: &str) {
+fn set_clipboard_text(owner: HWND, text: &str) {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let bytes = wide.len() * 2;
     unsafe {
-        if OpenClipboard(HWND::default()).is_err() {
+        if OpenClipboard(owner).is_err() {
             return;
         }
         let _ = EmptyClipboard();
@@ -424,30 +426,39 @@ fn set_clipboard_text(text: &str) {
             if !ptr.is_null() {
                 std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
                 let _ = GlobalUnlock(hmem);
-                let _ = SetClipboardData(CF_UNICODETEXT, windows::Win32::Foundation::HANDLE(hmem.0));
+                if SetClipboardData(CF_UNICODETEXT, windows::Win32::Foundation::HANDLE(hmem.0))
+                    .is_err()
+                {
+                    let _ = GlobalFree(hmem);
+                }
+            } else {
+                let _ = GlobalFree(hmem);
             }
         }
         let _ = CloseClipboard();
     }
 }
 
-fn get_clipboard_text() -> Option<String> {
+fn get_clipboard_text(owner: HWND) -> Option<String> {
     unsafe {
-        if OpenClipboard(HWND::default()).is_err() {
+        if OpenClipboard(owner).is_err() {
             return None;
         }
         let res = (|| -> Option<String> {
             let h = GetClipboardData(CF_UNICODETEXT).ok()?;
-            let ptr = GlobalLock(HGLOBAL(h.0)) as *const u16;
+            let hmem = HGLOBAL(h.0);
+            let max_u16 = GlobalSize(hmem) / 2;
+            if max_u16 == 0 {
+                return None;
+            }
+            let ptr = GlobalLock(hmem) as *const u16;
             if ptr.is_null() {
                 return None;
             }
-            let mut len = 0usize;
-            while *ptr.add(len) != 0 {
-                len += 1;
-            }
-            let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
-            let _ = GlobalUnlock(HGLOBAL(h.0));
+            let slice = std::slice::from_raw_parts(ptr, max_u16);
+            let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            let s = String::from_utf16_lossy(&slice[..len]);
+            let _ = GlobalUnlock(hmem);
             Some(s)
         })();
         let _ = CloseClipboard();

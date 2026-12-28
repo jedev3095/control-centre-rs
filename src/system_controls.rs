@@ -37,7 +37,7 @@ use windows::Win32::System::Threading::GetSystemTimes;
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
-    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE,
+    WBEM_FLAG_RETURN_IMMEDIATELY,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYEVENTF_KEYUP};
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -225,7 +225,7 @@ impl Brightness {
 
     fn wmi_get() -> Option<f64> {
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let co_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
             let res = (|| -> Option<f64> {
                 let locator: IWbemLocator =
                     CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -260,7 +260,7 @@ impl Brightness {
                     .ok()?;
                 let mut objs: [Option<IWbemClassObject>; 1] = [None];
                 let mut returned = 0u32;
-                let _ = enumerator.Next(WBEM_INFINITE, &mut objs, &mut returned);
+                let _ = enumerator.Next(2000, &mut objs, &mut returned);
                 if returned > 0 {
                     if let Some(ref obj) = objs[0] {
                         let mut val = VARIANT::default();
@@ -280,14 +280,16 @@ impl Brightness {
                 }
                 None
             })();
-            CoUninitialize();
+            if co_ok {
+                CoUninitialize();
+            }
             res
         }
     }
 
     fn wmi_set(percent: u8) {
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let co_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
             let _ = (|| -> windows::core::Result<()> {
                 let locator: IWbemLocator =
                     CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)?;
@@ -337,7 +339,7 @@ impl Brightness {
                 loop {
                     let mut objs: [Option<IWbemClassObject>; 1] = [None];
                     let mut returned = 0u32;
-                    let _ = enumerator.Next(WBEM_INFINITE, &mut objs, &mut returned);
+                    let _ = enumerator.Next(2000, &mut objs, &mut returned);
                     if returned == 0 {
                         break;
                     }
@@ -371,7 +373,9 @@ impl Brightness {
                 }
                 Ok(())
             })();
-            CoUninitialize();
+            if co_ok {
+                CoUninitialize();
+            }
         }
     }
 }
@@ -406,7 +410,7 @@ pub struct Radios;
 impl Radios {
     pub fn snapshot_sync() -> RadioSnapshot {
         unsafe {
-            let _ = RoInitialize(RO_INIT_MULTITHREADED);
+            let ro_ok = RoInitialize(RO_INIT_MULTITHREADED).is_ok();
             let res = (|| -> windows::core::Result<RadioSnapshot> {
                 let radios = Radio::GetRadiosAsync()?.get()?;
                 let mut snap = RadioSnapshot::default();
@@ -434,14 +438,16 @@ impl Radios {
                 Ok(snap)
             })()
             .unwrap_or_default();
-            RoUninitialize();
+            if ro_ok {
+                RoUninitialize();
+            }
             res
         }
     }
 
     pub fn set_kind_sync(kind_filter: Option<RadioKind>, on: bool) {
         unsafe {
-            let _ = RoInitialize(RO_INIT_MULTITHREADED);
+            let ro_ok = RoInitialize(RO_INIT_MULTITHREADED).is_ok();
             let _ = (|| -> windows::core::Result<()> {
                 let _ = Radio::RequestAccessAsync()?.get();
                 let radios = Radio::GetRadiosAsync()?.get()?;
@@ -453,7 +459,9 @@ impl Radios {
                 }
                 Ok(())
             })();
-            RoUninitialize();
+            if ro_ok {
+                RoUninitialize();
+            }
         }
     }
 }
@@ -488,12 +496,16 @@ pub struct Media;
 impl Media {
     pub fn snapshot_sync(last_art_key: &str) -> MediaSnapshot {
         unsafe {
-            let _ = RoInitialize(RO_INIT_MULTITHREADED);
+            let ro_ok = RoInitialize(RO_INIT_MULTITHREADED).is_ok();
             let res = (|| -> windows::core::Result<MediaSnapshot> {
                 let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()?.get()?;
                 let Ok(session) = manager.GetCurrentSession() else {
                     return Ok(MediaSnapshot::default());
                 };
+                let app_id = session
+                    .SourceAppUserModelId()
+                    .map(|h| h.to_string())
+                    .unwrap_or_default();
                 let playing = session
                     .GetPlaybackInfo()
                     .and_then(|i| i.PlaybackStatus())
@@ -507,7 +519,7 @@ impl Media {
                 } else {
                     raw_title.clone()
                 };
-                let key = format!("{raw_title}|{artist}");
+                let key = format!("{app_id}|{raw_title}|{artist}");
                 let mut thumbnail_bytes = None;
                 let mut art_key = key.clone();
                 if key != last_art_key {
@@ -534,7 +546,8 @@ impl Media {
                                 }
                             }
                         }
-                    } else {
+                    }
+                    if thumbnail_bytes.is_none() {
                         art_key.clear();
                     }
                 }
@@ -548,7 +561,9 @@ impl Media {
                 })
             })()
             .unwrap_or_default();
-            RoUninitialize();
+            if ro_ok {
+                RoUninitialize();
+            }
             res
         }
     }

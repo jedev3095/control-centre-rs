@@ -1,7 +1,7 @@
 use crate::bluetooth::{BluetoothDevices, BluetoothItem};
 use crate::config::{Catalog, Config, LayoutFile, TileConfig};
 use crate::d2d::{
-    color_with_alpha, global_icons, parse_color, D2dRenderer, W_NORMAL, W_SEMIBOLD,
+    color_with_alpha, parse_color, shared_icons, D2dRenderer, W_NORMAL, W_SEMIBOLD,
 };
 use crate::ui_widgets::{draw_slim_scrollbar, TextBoxState};
 use std::collections::HashSet;
@@ -99,7 +99,7 @@ impl TileEditorState {
                 .map(|d| d.name.to_string())
                 .unwrap_or_else(|| "Edit".to_string())
         };
-        let (icon_set, _) = global_icons();
+        let (icon_set, _) = shared_icons();
         let mut seen = HashSet::new();
         let mut icons = Vec::new();
         for g in GLYPHS
@@ -159,10 +159,10 @@ impl TileEditorState {
         }
         self.showing_all_icons = true;
         let existing: HashSet<String> = self.icons.iter().cloned().collect();
-        let (_, all) = global_icons();
+        let (_, all) = shared_icons();
         for g in all {
-            if !existing.contains(g) {
-                self.icons.push(g.clone());
+            if !existing.contains(&g) {
+                self.icons.push(g);
             }
         }
     }
@@ -212,7 +212,7 @@ pub enum SheetKind {
     Bluetooth(BluetoothSheetState),
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum SheetClickAction {
     Close,
     ConfirmYes,
@@ -243,6 +243,8 @@ pub struct ActiveSheet {
     pub card_rect: D2D_RECT_F,
     pub viewport_rect: D2D_RECT_F,
     pub hits: Vec<SheetHit>,
+    pub mouse_down_action: Option<SheetClickAction>,
+    pub mouse_down_outside: bool,
     pub scrollbar_thumb: Option<D2D_RECT_F>,
     pub icon_scrollbar_thumb: Option<D2D_RECT_F>,
 }
@@ -257,6 +259,8 @@ impl ActiveSheet {
             card_rect: D2D_RECT_F::default(),
             viewport_rect: D2D_RECT_F::default(),
             hits: Vec::new(),
+            mouse_down_action: None,
+            mouse_down_outside: false,
             scrollbar_thumb: None,
             icon_scrollbar_thumb: None,
         }
@@ -844,9 +848,9 @@ impl ActiveSheet {
                                 d2d.draw_rounded_border(sw, 17.0, 1.0, None, alpha);
                             }
                             d2d.draw_icon(g, 15.0, sw, white);
-                            if mouse.1 >= icon_vp.top && mouse.1 <= icon_vp.bottom {
+                            if let Some(clipped) = intersect_rect(sw, icon_vp) {
                                 new_hits.push(SheetHit {
-                                    rect: sw,
+                                    rect: clipped,
                                     action: SheetClickAction::EditorPickIcon(g.clone()),
                                     tooltip: None,
                                 });
@@ -977,7 +981,15 @@ impl ActiveSheet {
             alpha,
         );
         self.icon_scrollbar_thumb = icon_sb_thumb;
-        self.hits = new_hits;
+        // Intersect all hit rects with the visible viewport so scrolled-out items cannot be clicked in card padding.
+        let vp = self.viewport_rect;
+        self.hits = new_hits
+            .into_iter()
+            .filter_map(|mut h| {
+                h.rect = intersect_rect(h.rect, vp)?;
+                Some(h)
+            })
+            .collect();
     }
 
     fn measure_content(&self, d2d: &D2dRenderer, config: &Config, inner_w: f32) -> f32 {
@@ -1054,6 +1066,18 @@ impl ActiveSheet {
             }
         }
         h
+    }
+}
+
+fn intersect_rect(a: D2D_RECT_F, b: D2D_RECT_F) -> Option<D2D_RECT_F> {
+    let left = a.left.max(b.left);
+    let top = a.top.max(b.top);
+    let right = a.right.min(b.right);
+    let bottom = a.bottom.min(b.bottom);
+    if right > left && bottom > top {
+        Some(D2D_RECT_F { left, top, right, bottom })
+    } else {
+        None
     }
 }
 

@@ -11,7 +11,9 @@ use windows::Foundation::Collections::{IIterable, IIterable_Impl, IIterator, IIt
 use windows::Foundation::IPropertyValue;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::IO::DeviceIoControl;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,28 +196,10 @@ impl BluetoothDevices {
         if address == 0 {
             return;
         }
-        #[repr(C)]
-        struct RadioSearch {
-            size: u32,
-        }
-        type FnFindFirst = unsafe extern "system" fn(*mut RadioSearch, *mut HANDLE) -> *mut c_void;
-        type FnFindClose = unsafe extern "system" fn(*mut c_void) -> i32;
+        let Some((find_first, find_close)) = bth_procs() else {
+            return;
+        };
         unsafe {
-            let dll: Vec<u16> = "bthprops.cpl\0".encode_utf16().collect();
-            let Ok(module) = LoadLibraryW(PCWSTR(dll.as_ptr())) else {
-                return;
-            };
-            let Some(p_first) = GetProcAddress(module, PCSTR(b"BluetoothFindFirstRadio\0".as_ptr()))
-            else {
-                return;
-            };
-            let Some(p_close) = GetProcAddress(module, PCSTR(b"BluetoothFindRadioClose\0".as_ptr()))
-            else {
-                return;
-            };
-            let find_first: FnFindFirst = std::mem::transmute(p_first);
-            let find_close: FnFindClose = std::mem::transmute(p_close);
-
             let mut opts = RadioSearch {
                 size: std::mem::size_of::<RadioSearch>() as u32,
             };
@@ -239,6 +223,28 @@ impl BluetoothDevices {
             let _ = CloseHandle(radio);
         }
     }
+}
+
+#[repr(C)]
+struct RadioSearch {
+    size: u32,
+}
+type FnFindFirst = unsafe extern "system" fn(*mut RadioSearch, *mut HANDLE) -> *mut c_void;
+type FnFindClose = unsafe extern "system" fn(*mut c_void) -> i32;
+
+static BTH_PROCS: OnceLock<Option<(FnFindFirst, FnFindClose)>> = OnceLock::new();
+
+fn bth_procs() -> Option<(FnFindFirst, FnFindClose)> {
+    *BTH_PROCS.get_or_init(|| unsafe {
+        let dll: Vec<u16> = "bthprops.cpl\0".encode_utf16().collect();
+        let module = LoadLibraryExW(PCWSTR(dll.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+        let p_first = GetProcAddress(module, PCSTR(b"BluetoothFindFirstRadio\0".as_ptr()))?;
+        let p_close = GetProcAddress(module, PCSTR(b"BluetoothFindRadioClose\0".as_ptr()))?;
+        Some((
+            std::mem::transmute::<_, FnFindFirst>(p_first),
+            std::mem::transmute::<_, FnFindClose>(p_close),
+        ))
+    })
 }
 
 #[implement(IIterable<HSTRING>)]

@@ -71,6 +71,7 @@ fn compile_hlsl_shaders() {
             ("Glass", "ps_4_0", "glass.ps.dxbc"),
             ("BlitUi", "ps_4_0", "blit_ui.ps.dxbc"),
             ("Diff", "ps_4_0", "diff.ps.dxbc"),
+            ("BlankCheck", "ps_4_0", "blank_check.ps.dxbc"),
         ];
 
         let src_name = CString::new("glass.hlsl").unwrap();
