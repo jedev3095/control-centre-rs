@@ -427,6 +427,7 @@ pub struct D2dRenderer {
     pub dc: ID2D1DeviceContext,
     pub fonts: Rc<FontResources>,
     pub round_stroke: ID2D1StrokeStyle,
+    pub cap_round_stroke: ID2D1StrokeStyle,
     pub wic: IWICImagingFactory,
     solid_brush: Option<ID2D1SolidColorBrush>,
     glyph_cache: HashMap<(u32, u32), (ID2D1PathGeometry, D2D_RECT_F)>,
@@ -455,15 +456,25 @@ impl D2dRenderer {
                 .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
                 .map_err(|e| format!("CreateDeviceContext: {e}"))?;
 
+            // Match C# Icon.cs: LineJoin = Round, default flat caps for crisp icon outlines.
             let stroke_props = D2D1_STROKE_STYLE_PROPERTIES1 {
-                startCap: D2D1_CAP_STYLE_ROUND,
-                endCap: D2D1_CAP_STYLE_ROUND,
                 lineJoin: D2D1_LINE_JOIN_ROUND,
                 ..Default::default()
             };
             let round_stroke: ID2D1StrokeStyle = factory
                 .CreateStrokeStyle(&stroke_props, None)
                 .map_err(|e| format!("CreateStrokeStyle: {e}"))?
+                .into();
+
+            let cap_stroke_props = D2D1_STROKE_STYLE_PROPERTIES1 {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                ..Default::default()
+            };
+            let cap_round_stroke: ID2D1StrokeStyle = factory
+                .CreateStrokeStyle(&cap_stroke_props, None)
+                .map_err(|e| format!("CreateStrokeStyle cap: {e}"))?
                 .into();
 
             let wic: IWICImagingFactory =
@@ -482,6 +493,7 @@ impl D2dRenderer {
                 dc,
                 fonts,
                 round_stroke,
+                cap_round_stroke,
                 wic,
                 solid_brush,
                 glyph_cache: HashMap::new(),
@@ -885,7 +897,8 @@ impl D2dRenderer {
                     });
                     sink.EndFigure(D2D1_FIGURE_END_OPEN);
                     if sink.Close().is_ok() {
-                        self.dc.DrawGeometry(&path, &fb, thickness, &self.round_stroke);
+                        self.dc
+                            .DrawGeometry(&path, &fb, thickness, &self.cap_round_stroke);
                     }
                 }
             }

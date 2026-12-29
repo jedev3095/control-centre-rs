@@ -3293,8 +3293,8 @@ impl OverlayInner {
                             cursor_move: false,
                             press_key: Some(press_key),
                         });
-                        // Small `…` badge on Mic off tile to open Quick Audio Input (Mic) switcher!
-                        if tile.tile_type == "mic" {
+                        // Show `…` badge on Mic off tile only on hover so resting state matches C# 100%.
+                        if tile.tile_type == "mic" && is_hovered {
                             let bx = tw - 24.0;
                             let by = th - 24.0;
                             let badge = D2D_RECT_F { left: bx, top: by, right: bx + 24.0, bottom: by + 24.0 };
@@ -3386,7 +3386,7 @@ impl OverlayInner {
         let blur_less = "Less blur".to_string();
         let blur_more = format!("More blur ({blur_pct}%)");
         let items: Vec<(&str, &str, Option<&str>, HitAction)> = vec![
-            ("Add", "\u{E710}", None, HitAction::ToolbarAdd),
+            ("Add a control", "\u{E710}", None, HitAction::ToolbarAdd),
             ("Smaller", "\u{E738}", None, HitAction::ToolbarSmaller),
             ("Bigger", "\u{E710}", None, HitAction::ToolbarBigger),
             (&blur_less, "\u{E738}", None, HitAction::ToolbarBlurDown),
@@ -3560,27 +3560,37 @@ impl OverlayInner {
                 });
             }
             if let Some((more_act, more_tip, more_pk)) = more_opt {
-                let bx = 10.0 + (c + 1) as f32 * cell_sz - 28.0;
-                let by = 10.0 + (r + 1) as f32 * cell_sz - 28.0;
-                let badge = D2D_RECT_F { left: bx, top: by, right: bx + 28.0, bottom: by + 28.0 };
-                d2d.fill_rounded_rect(badge, 14.0, color_with_alpha(parse_color(Some("#E6636366"), "#636366"), alpha));
-                d2d.draw_rounded_border(badge, 14.0, 1.0, None, alpha);
-                d2d.draw_icon("\u{E712}", 13.0, badge, white);
-                if !self.editing {
-                    let sr = D2D_RECT_F {
-                        left: tile_screen.left + badge.left * s,
-                        top: tile_screen.top + badge.top * s,
-                        right: tile_screen.left + badge.right * s,
-                        bottom: tile_screen.top + badge.bottom * s,
-                    };
-                    self.hits.push(HitItem {
-                        rect: sr,
-                        action: more_act,
-                        tooltip: Some(more_tip.to_string()),
-                        cursor_hand: true,
-                        cursor_move: false,
-                        press_key: Some(more_pk),
-                    });
+                let is_bt = matches!(more_act, HitAction::ConnectivityBluetoothMore);
+                let cell_sr = D2D_RECT_F {
+                    left: tile_screen.left + (10.0 + c as f32 * cell_sz) * s,
+                    top: tile_screen.top + (10.0 + r as f32 * cell_sz) * s,
+                    right: tile_screen.left + (10.0 + (c + 1) as f32 * cell_sz) * s,
+                    bottom: tile_screen.top + (10.0 + (r + 1) as f32 * cell_sz) * s,
+                };
+                // Keep Bluetooth `…` always visible (matching C#); show Wi-Fi `…` on hover for clean visual parity.
+                if is_bt || (!self.editing && self.sheet.is_none() && point_in_rect(self.mouse, cell_sr)) {
+                    let bx = 10.0 + (c + 1) as f32 * cell_sz - 28.0;
+                    let by = 10.0 + (r + 1) as f32 * cell_sz - 28.0;
+                    let badge = D2D_RECT_F { left: bx, top: by, right: bx + 28.0, bottom: by + 28.0 };
+                    d2d.fill_rounded_rect(badge, 14.0, color_with_alpha(parse_color(Some("#E6636366"), "#636366"), alpha));
+                    d2d.draw_rounded_border(badge, 14.0, 1.0, None, alpha);
+                    d2d.draw_icon("\u{E712}", 13.0, badge, white);
+                    if !self.editing {
+                        let sr = D2D_RECT_F {
+                            left: tile_screen.left + badge.left * s,
+                            top: tile_screen.top + badge.top * s,
+                            right: tile_screen.left + badge.right * s,
+                            bottom: tile_screen.top + badge.bottom * s,
+                        };
+                        self.hits.push(HitItem {
+                            rect: sr,
+                            action: more_act,
+                            tooltip: Some(more_tip.to_string()),
+                            cursor_hand: true,
+                            cursor_move: false,
+                            press_key: Some(more_pk),
+                        });
+                    }
                 }
             }
         }
@@ -3627,10 +3637,13 @@ impl OverlayInner {
             d2d.draw_icon("\u{E8D6}", 20.0, art, dim);
         }
 
-        // Title & artist centered vertically in middle row (66..th-50)
+        let is_wide = tw > 260.0;
+        let tile_hovered = !self.editing && self.sheet.is_none() && point_in_rect(self.mouse, tile_screen);
+
+        // Title & artist centered vertically in middle row (66..th-50), matching C# Tiles.cs exactly
         let mid_top = 66.0;
         let mid_bot = th - 50.0;
-        let text_h = if self.media.artist.is_empty() { 20.0 } else { 36.0 };
+        let text_h = if self.media.artist.is_empty() { 18.0 } else { 33.0 };
         let ty = (mid_top + mid_bot - text_h) * 0.5;
         d2d.draw_text(
             &self.media.title,
@@ -3641,7 +3654,7 @@ impl OverlayInner {
             DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
             false,
             true,
-            D2D_RECT_F { left: 21.0, top: ty, right: tw - 21.0, bottom: ty + 20.0 },
+            D2D_RECT_F { left: 21.0, top: ty, right: tw - 21.0, bottom: ty + 19.0 },
             white,
         );
         if !self.media.artist.is_empty() {
@@ -3654,7 +3667,7 @@ impl OverlayInner {
                 DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
                 false,
                 true,
-                D2D_RECT_F { left: 21.0, top: ty + 19.0, right: tw - 21.0, bottom: ty + 36.0 },
+                D2D_RECT_F { left: 21.0, top: ty + 17.5, right: tw - 21.0, bottom: ty + 34.0 },
                 dim,
             );
         }
@@ -3665,7 +3678,7 @@ impl OverlayInner {
                 left: tile_screen.left + 16.0 * s,
                 top: tile_screen.top + 16.0 * s,
                 right: tile_screen.left + (tw - 16.0) * s,
-                bottom: tile_screen.top + (th - 52.0) * s,
+                bottom: tile_screen.top + (th - 50.0) * s,
             };
             self.hits.push(HitItem {
                 rect: focus_r,
@@ -3677,8 +3690,8 @@ impl OverlayInner {
             });
         }
 
-        // Source switcher pill at top-right when multiple media sessions are active
-        if self.media.sessions.len() > 1 {
+        // Source switcher pill: always shown on spacious 4x2, hover-only on 2x2 so resting 2x2 matches C# 100%!
+        if self.media.sessions.len() > 1 && (is_wide || tile_hovered) {
             let cur_idx = self
                 .media
                 .sessions
@@ -3690,9 +3703,9 @@ impl OverlayInner {
             let (lw, _) = d2d.measure_text(&lbl, false, 11.0, W_SEMIBOLD, tw - 92.0, false);
             let pw = (lw + 18.0).min(tw - 88.0).max(58.0);
             let pill = D2D_RECT_F {
-                left: tw - 18.0 - pw,
+                left: tw - 21.0 - pw,
                 top: 22.0,
-                right: tw - 18.0,
+                right: tw - 21.0,
                 bottom: 46.0,
             };
             d2d.fill_rounded_rect(pill, 12.0, glass);
@@ -3727,7 +3740,7 @@ impl OverlayInner {
             }
         }
 
-        // Bottom controls: Prev, Play/Pause, Next (each 48x36)
+        // Bottom controls: Prev, Play/Pause, Next — exact C# Ui.Pill(48, 36) with 1px Ui.Edge glass rims!
         let play_glyph = if self.media.playing { "\u{F8AE}" } else { "\u{F5B0}" };
         let btns = [
             ("\u{F8AC}", 18.0f32, 0xB1u8),
@@ -3736,7 +3749,11 @@ impl OverlayInner {
         ];
         let total_w = 48.0 * 3.0;
         let start_x = (tw - total_w) * 0.5;
-        let cy = th - 18.0 - 36.0;
+        let cy = if is_wide && self.media.active && self.media.timeline_end_ms > 0 {
+            th - 18.0 - 36.0
+        } else {
+            th - 14.0 - 36.0
+        };
         for (i, (g, sz, vk)) in btns.into_iter().enumerate() {
             let r = D2D_RECT_F {
                 left: start_x + i as f32 * 48.0,
@@ -3744,7 +3761,20 @@ impl OverlayInner {
                 right: start_x + (i + 1) as f32 * 48.0,
                 bottom: cy + 36.0,
             };
-            d2d.draw_icon(g, sz, r, white);
+            let pk = 2100 + i as u64;
+            let pscale = self.press_anims.get(&pk).map(|a| a.value()).unwrap_or(1.0);
+            let btn_r = if (pscale - 1.0).abs() > 1e-3 {
+                let bx = (r.left + r.right) * 0.5;
+                let by = (r.top + r.bottom) * 0.5;
+                let hw = 24.0 * pscale;
+                let hh = 18.0 * pscale;
+                D2D_RECT_F { left: bx - hw, top: by - hh, right: bx + hw, bottom: by + hh }
+            } else {
+                r
+            };
+            // Match C# Ui.Pill(48, 36): transparent fill with 1px Ui.Edge rim!
+            d2d.draw_rounded_border(btn_r, 18.0 * pscale, 1.0, None, alpha);
+            d2d.draw_icon(g, sz * pscale, btn_r, white);
             if !self.editing {
                 let sr = D2D_RECT_F {
                     left: tile_screen.left + r.left * s,
@@ -3758,13 +3788,13 @@ impl OverlayInner {
                     tooltip: None,
                     cursor_hand: true,
                     cursor_move: false,
-                    press_key: Some(2100 + i as u64),
+                    press_key: Some(pk),
                 });
             }
         }
 
-        // Subtle progress bar along the bottom when timeline info is available
-        if self.media.active && self.media.timeline_end_ms > 0 {
+        // Subtle progress bar along the bottom of the 4x2 Now Playing tile (keeps 2x2 100% pure like C#).
+        if is_wide && self.media.active && self.media.timeline_end_ms > 0 {
             let extra = if self.media.playing {
                 self.media.timeline_at.elapsed().as_millis() as u64
             } else {
@@ -3774,7 +3804,7 @@ impl OverlayInner {
             let frac = (pos as f32 / self.media.timeline_end_ms as f32).clamp(0.0, 1.0);
             let bar_x = 22.0;
             let bar_w = tw - 44.0;
-            let bar_y = th - 11.0;
+            let bar_y = th - 10.0;
             d2d.fill_rounded_rect(
                 D2D_RECT_F { left: bar_x, top: bar_y, right: bar_x + bar_w, bottom: bar_y + 3.0 },
                 1.5,
@@ -3908,38 +3938,40 @@ impl OverlayInner {
                 press_key: None,
             });
 
-            // Centered top `…` badge inside the slider pill: Volume -> Mixer, Brightness -> Multi-monitor displays
-            let badge = D2D_RECT_F {
-                left: (tw - 28.0) * 0.5,
-                top: 10.0,
-                right: (tw + 28.0) * 0.5,
-                bottom: 30.0,
-            };
-            d2d.fill_rounded_rect(badge, 10.0, color_with_alpha(parse_color(Some("#A03A3A3C"), "#3A3A3C"), alpha));
-            d2d.draw_rounded_border(badge, 10.0, 1.0, None, alpha);
-            d2d.draw_icon("\u{E712}", 10.0, badge, white);
-            let sr = D2D_RECT_F {
-                left: tile_screen.left + badge.left * s,
-                top: tile_screen.top + badge.top * s,
-                right: tile_screen.left + badge.right * s,
-                bottom: tile_screen.top + badge.bottom * s,
-            };
-            self.hits.push(HitItem {
-                rect: sr,
-                action: if is_brightness {
-                    HitAction::BrightnessMore
-                } else {
-                    HitAction::VolumeMore
-                },
-                tooltip: Some(if is_brightness {
-                    "All displays brightness".to_string()
-                } else {
-                    "Volume mixer & outputs".to_string()
-                }),
-                cursor_hand: true,
-                cursor_move: false,
-                press_key: Some(if is_brightness { 2302 } else { 2303 }),
-            });
+            // Show top `…` badge ONLY when hovering this slider so resting capsules match C# 100%!
+            if self.sheet.is_none() && point_in_rect(self.mouse, tile_screen) {
+                let badge = D2D_RECT_F {
+                    left: (tw - 28.0) * 0.5,
+                    top: 10.0,
+                    right: (tw + 28.0) * 0.5,
+                    bottom: 30.0,
+                };
+                d2d.fill_rounded_rect(badge, 10.0, color_with_alpha(parse_color(Some("#A03A3A3C"), "#3A3A3C"), alpha));
+                d2d.draw_rounded_border(badge, 10.0, 1.0, None, alpha);
+                d2d.draw_icon("\u{E712}", 10.0, badge, white);
+                let sr = D2D_RECT_F {
+                    left: tile_screen.left + badge.left * s,
+                    top: tile_screen.top + badge.top * s,
+                    right: tile_screen.left + badge.right * s,
+                    bottom: tile_screen.top + badge.bottom * s,
+                };
+                self.hits.push(HitItem {
+                    rect: sr,
+                    action: if is_brightness {
+                        HitAction::BrightnessMore
+                    } else {
+                        HitAction::VolumeMore
+                    },
+                    tooltip: Some(if is_brightness {
+                        "All displays brightness".to_string()
+                    } else {
+                        "Volume mixer & outputs".to_string()
+                    }),
+                    cursor_hand: true,
+                    cursor_move: false,
+                    press_key: Some(if is_brightness { 2302 } else { 2303 }),
+                });
+            }
         }
     }
 
@@ -3949,7 +3981,7 @@ impl OverlayInner {
         let date_str = now.format("%A, %-d %B").to_string();
         let font_sz = if tile_h == 1 { 34.0 } else { 50.0 };
         if tile_h > 1 {
-            let total_h = 62.0 + 20.0;
+            let total_h = 76.0;
             let top = (th - total_h) * 0.5;
             d2d.draw_text(
                 &time_str,
@@ -3960,7 +3992,7 @@ impl OverlayInner {
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 false,
                 false,
-                D2D_RECT_F { left: 4.0, top, right: tw - 4.0, bottom: top + 60.0 },
+                D2D_RECT_F { left: 4.0, top, right: tw - 4.0, bottom: top + 58.0 },
                 white,
             );
             d2d.draw_text(
@@ -3972,7 +4004,7 @@ impl OverlayInner {
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 false,
                 true,
-                D2D_RECT_F { left: 8.0, top: top + 60.0, right: tw - 8.0, bottom: top + 82.0 },
+                D2D_RECT_F { left: 8.0, top: top + 55.0, right: tw - 8.0, bottom: top + 76.0 },
                 dim,
             );
         } else {
@@ -4041,7 +4073,6 @@ impl OverlayInner {
         let lead = first.weekday().num_days_from_monday();
         let rows = (lead + days + 6) / 7;
         let row_h = 100.0 / rows as f32;
-        let red_brush = d2d.solid(color_with_alpha(parse_color(Some("#FF453A"), "#FF453A"), alpha));
 
         for d in 1..=days {
             let slot = lead + d - 1;
@@ -4054,7 +4085,8 @@ impl OverlayInner {
                 bottom: y + (row + 1) as f32 * row_h,
             };
             if d == today.day() {
-                if let Some(ref b) = red_brush {
+                // Set brush color immediately before FillEllipse so prior draw_text calls don't overwrite it!
+                if let Some(b) = d2d.solid(color_with_alpha(parse_color(Some("#FF453A"), "#FF453A"), alpha)) {
                     let ell = D2D1_ELLIPSE {
                         point: D2D_POINT_2F {
                             x: (cell.left + cell.right) * 0.5,
@@ -4064,7 +4096,7 @@ impl OverlayInner {
                         radiusY: 9.0,
                     };
                     unsafe {
-                        d2d.dc.FillEllipse(&ell, b);
+                        d2d.dc.FillEllipse(&ell, &b);
                     }
                 }
             }
@@ -4103,11 +4135,11 @@ impl OverlayInner {
             ("Memory", "#0A84FF", self.ram_val),
             ("Disk", "#FF9F0A", self.disk_val),
         ];
-        let row_h = 40.0;
-        let start_y = (th - row_h * 3.0 + 12.0) * 0.5;
+        let row_h = 41.0;
+        let start_y = (th - row_h * 3.0) * 0.5;
         let mut y = start_y;
         for (name, hex, val) in rows {
-            let head = D2D_RECT_F { left: 20.0, top: y, right: 20.0 + left_w, bottom: y + 16.0 };
+            let head = D2D_RECT_F { left: 20.0, top: y, right: 20.0 + left_w, bottom: y + 17.0 };
             d2d.draw_text(
                 name,
                 false,
@@ -4133,10 +4165,10 @@ impl OverlayInner {
                 head,
                 dim,
             );
-            let track = D2D_RECT_F { left: 20.0, top: y + 21.0, right: 20.0 + left_w, bottom: y + 28.0 };
+            let track = D2D_RECT_F { left: 20.0, top: y + 22.0, right: 20.0 + left_w, bottom: y + 29.0 };
             d2d.fill_rounded_rect(track, 3.5, glass);
             let fw = (val as f32 * left_w).max(7.0).min(left_w);
-            let fill = D2D_RECT_F { left: 20.0, top: y + 21.0, right: 20.0 + fw, bottom: y + 28.0 };
+            let fill = D2D_RECT_F { left: 20.0, top: y + 22.0, right: 20.0 + fw, bottom: y + 29.0 };
             d2d.fill_rounded_rect(fill, 3.5, color_with_alpha(parse_color(Some(hex), hex), alpha));
             y += row_h;
         }
