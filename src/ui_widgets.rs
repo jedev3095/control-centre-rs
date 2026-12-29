@@ -413,7 +413,7 @@ fn utf16_offset_to_utf8(s: &str, u16_off: usize) -> usize {
     s.len()
 }
 
-fn set_clipboard_text(owner: HWND, text: &str) {
+pub fn set_clipboard_text(owner: HWND, text: &str) {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let bytes = wide.len() * 2;
     unsafe {

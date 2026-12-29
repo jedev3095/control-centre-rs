@@ -8,6 +8,7 @@ mod d2d;
 mod glass;
 mod gpu;
 mod hotkey;
+mod network;
 mod overlay;
 mod power;
 mod selftest;
@@ -70,6 +71,7 @@ const WM_APP_SHORTCUT_CLOSED: u32 = WM_APP + 5;
 const CMD_OPEN: usize = 1001;
 const CMD_STARTUP: usize = 1002;
 const CMD_LIVE: usize = 1003;
+const CMD_AUTO_STILL_REMOTE: usize = 1008;
 const CMD_KEYS: usize = 1004;
 const CMD_FOLDER: usize = 1005;
 const CMD_SHORTCUT: usize = 1006;
@@ -138,9 +140,10 @@ fn run_app(args: &[String]) -> i32 {
     if !Config::file_path().exists() {
         config.save();
     }
-    let overlay = Overlay::new(config);
+    let mut overlay = Overlay::new(config);
 
     let msg_hwnd = create_message_window();
+    overlay.set_tray_hwnd(msg_hwnd);
     let hotkey = Hotkey::new(msg_hwnd);
     let mut brightness_keys = BrightnessKeys::new(msg_hwnd);
     if overlay.with_config(|c| c.brightness_keys) {
@@ -320,17 +323,24 @@ impl AppHost {
         }
     }
 
-    fn build_tray_menu_state(&self) -> (HWND, bool, bool, bool) {
+    fn build_tray_menu_state(&self) -> (HWND, bool, bool, bool, bool) {
         (
             self.msg_hwnd,
             SystemToggles::start_with_windows(),
             self.overlay.with_config(|c| c.live),
+            self.overlay.with_config(|c| c.auto_still_remote),
             self.overlay.with_config(|c| c.brightness_keys),
         )
     }
 }
 
-fn show_tray_menu_unborrowed(msg_hwnd: HWND, startup: bool, live: bool, keys: bool) {
+fn show_tray_menu_unborrowed(
+    msg_hwnd: HWND,
+    startup: bool,
+    live: bool,
+    auto_still_remote: bool,
+    keys: bool,
+) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
             return;
@@ -347,6 +357,11 @@ fn show_tray_menu_unborrowed(msg_hwnd: HWND, startup: bool, live: bool, keys: bo
         add_item(CMD_OPEN, "Open", None);
         add_item(CMD_STARTUP, "Start with Windows", Some(startup));
         add_item(CMD_LIVE, "Live background", Some(live));
+        add_item(
+            CMD_AUTO_STILL_REMOTE,
+            "Auto still mode on remote desktop",
+            Some(auto_still_remote),
+        );
         add_item(CMD_KEYS, "Keyboard brightness keys", Some(keys));
         add_item(CMD_FOLDER, "Settings folder", None);
         add_item(CMD_SHORTCUT, "Change shortcut\u{2026}", None);
@@ -468,8 +483,8 @@ unsafe extern "system" fn msg_wndproc(
             } else if ev == WM_RBUTTONUP {
                 // Drop borrow BEFORE TrackPopupMenu pumps nested messages!
                 let menu_state = (*ptr).try_borrow().ok().map(|h| h.build_tray_menu_state());
-                if let Some((mh, startup, live, keys)) = menu_state {
-                    show_tray_menu_unborrowed(mh, startup, live, keys);
+                if let Some((mh, startup, live, auto_still, keys)) = menu_state {
+                    show_tray_menu_unborrowed(mh, startup, live, auto_still, keys);
                 }
             }
             LRESULT(0)
@@ -489,6 +504,14 @@ unsafe extern "system" fn msg_wndproc(
                     if let Ok(mut host) = (*ptr).try_borrow_mut() {
                         host.overlay.with_config_mut(|c| {
                             c.live = !c.live;
+                            c.save();
+                        });
+                    }
+                }
+                CMD_AUTO_STILL_REMOTE => {
+                    if let Ok(mut host) = (*ptr).try_borrow_mut() {
+                        host.overlay.with_config_mut(|c| {
+                            c.auto_still_remote = !c.auto_still_remote;
                             c.save();
                         });
                     }

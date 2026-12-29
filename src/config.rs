@@ -29,6 +29,14 @@ pub struct TileConfig {
     pub target: Option<String>,
     #[serde(rename = "Args", default)]
     pub args: Option<String>,
+    #[serde(rename = "WorkDir", default, skip_serializing_if = "Option::is_none")]
+    pub work_dir: Option<String>,
+    #[serde(rename = "Admin", default, skip_serializing_if = "Option::is_none")]
+    pub admin: Option<bool>,
+    #[serde(rename = "Hidden", default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<bool>,
+    #[serde(rename = "IconPath", default, skip_serializing_if = "Option::is_none")]
+    pub icon_path: Option<String>,
 }
 
 fn default_one() -> i32 {
@@ -48,6 +56,10 @@ impl TileConfig {
             glyph: None,
             target: None,
             args: None,
+            work_dir: None,
+            admin: None,
+            hidden: None,
+            icon_path: None,
         }
     }
 
@@ -87,8 +99,11 @@ impl Catalog {
         TileDef { tile_type: "clock", name: "Clock", glyph: "\u{E917}", color: "#FF9F0A", sizes: &[(2, 2), (2, 1)] },
         TileDef { tile_type: "calendar", name: "Calendar", glyph: "\u{E787}", color: "#FF453A", sizes: &[(2, 2)] },
         TileDef { tile_type: "system", name: "System", glyph: "\u{E9D9}", color: "#30D158", sizes: &[(2, 2), (4, 2)] },
+        TileDef { tile_type: "pomodoro", name: "Pomodoro timer", glyph: "\u{E916}", color: "#FF9F0A", sizes: &[(2, 2), (1, 1)] },
+        TileDef { tile_type: "clipboard", name: "Clipboard", glyph: "\u{E77F}", color: "#64D2FF", sizes: &[(2, 2), (2, 1), (1, 1)] },
         TileDef { tile_type: "custom", name: "My button", glyph: "\u{E710}", color: "#0A84FF", sizes: BUTTON_SIZES },
         TileDef { tile_type: "mixer", name: "Volume mixer", glyph: "\u{E9E9}", color: "#0A84FF", sizes: BUTTON_SIZES },
+        TileDef { tile_type: "mic_input", name: "Mic switcher", glyph: "\u{E720}", color: "#FF9F0A", sizes: BUTTON_SIZES },
         TileDef { tile_type: "mute", name: "Mute", glyph: "\u{E74F}", color: "#FF453A", sizes: BUTTON_SIZES },
         TileDef { tile_type: "mic", name: "Mic off", glyph: "\u{E720}", color: "#FF9F0A", sizes: BUTTON_SIZES },
         TileDef { tile_type: "darkmode", name: "Dark mode", glyph: "\u{E793}", color: "#5E5CE6", sizes: BUTTON_SIZES },
@@ -127,6 +142,8 @@ pub struct Config {
     pub blur: f64,
     #[serde(rename = "Live")]
     pub live: bool,
+    #[serde(rename = "AutoStillRemote")]
+    pub auto_still_remote: bool,
     #[serde(rename = "BrightnessKeys")]
     pub brightness_keys: bool,
     #[serde(rename = "Tiles")]
@@ -143,6 +160,8 @@ struct RawConfig {
     blur: Option<f64>,
     #[serde(rename = "Live")]
     live: Option<bool>,
+    #[serde(rename = "AutoStillRemote")]
+    auto_still_remote: Option<bool>,
     #[serde(rename = "BrightnessKeys")]
     brightness_keys: Option<bool>,
     #[serde(rename = "Tiles")]
@@ -156,6 +175,7 @@ impl Config {
             scale: 1.0,
             blur: 1.0,
             live: true,
+            auto_still_remote: true,
             brightness_keys: true,
             tiles: Vec::new(),
         }
@@ -183,6 +203,7 @@ impl Config {
                         scale: raw.scale.unwrap_or(1.0),
                         blur: raw.blur.unwrap_or(1.0),
                         live: raw.live.unwrap_or(true),
+                        auto_still_remote: raw.auto_still_remote.unwrap_or(true),
                         brightness_keys: raw.brightness_keys.unwrap_or(true),
                         tiles: raw.tiles.unwrap().into_iter().flatten().collect(),
                     };
@@ -281,6 +302,10 @@ impl Config {
             glyph: Some("\u{E714}".to_string()),
             target: Some("https://www.youtube.com".to_string()),
             args: None,
+            work_dir: None,
+            admin: None,
+            hidden: None,
+            icon_path: None,
         });
         c.tiles.push(TileConfig::new("restart", 6, 4, 1, 1));
         c.tiles.push(TileConfig::new("shutdown", 7, 4, 1, 1));
@@ -380,6 +405,8 @@ impl LayoutFile {
         for t in &mut copy {
             t.target = t.target.as_deref().map(Self::portable);
             t.args = t.args.as_deref().map(Self::portable);
+            t.work_dir = t.work_dir.as_deref().map(Self::portable);
+            t.icon_path = t.icon_path.as_deref().map(Self::portable);
         }
         let json = serde_json::to_string_pretty(&LayoutContentsOut { tiles: &copy })
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;

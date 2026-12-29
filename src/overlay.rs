@@ -7,16 +7,19 @@ use crate::d2d::{
 };
 use crate::glass::Snapshot;
 use crate::gpu::{CaptureOutcome, GlassShape, GpuBackdrop};
+use crate::network::{is_remote_session_active, NetSpeed, NetworkController, NetworkSnapshot};
 use crate::power::{Hdr, Power};
 use crate::sheets::{
-    make_import_confirm_details, ActiveSheet, BluetoothSheetState, ConfirmAction, SheetClickAction,
-    SheetKind, TileEditorState, PAGES,
+    make_import_confirm_details, ActiveSheet, AudioInputSheetState, BluetoothSheetState,
+    ConfirmAction, DisplaysSheetState, NetworkSheetState, SheetClickAction, SheetKind,
+    TileEditorState, PAGES,
 };
 use crate::switches::{DoNotDisturb, NightLight};
 use crate::system_controls::{
-    Brightness, Media, MediaSnapshot, RadioSnapshot, Radios, Shell, Stats, SystemToggles,
+    play_timer_chime, Brightness, ClipboardPreview, ClipboardTools, GpuSnapshot, Media,
+    MediaSnapshot, MonitorDisplayInfo, RadioSnapshot, Radios, Shell, Stats, SystemToggles,
 };
-use crate::ui_widgets::{open_file_dialog, save_file_dialog, ScalarAnim};
+use crate::ui_widgets::{open_file_dialog, save_file_dialog, set_clipboard_text, ScalarAnim};
 use chrono::{Datelike, Local, NaiveDate, Timelike};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -73,8 +76,10 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_SHIFT, VK_TAB,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_MENU,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
+use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_INFO, NIIF_INFO, NIM_MODIFY, NOTIFYICONDATAW};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, KillTimer,
     LoadCursorW, PostMessageW, RegisterClassW, SetForegroundWindow, SetTimer,
@@ -82,8 +87,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEALL, SWP_NOACTIVATE, SW_HIDE,
     SW_SHOW, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_ACTIVATE,
     WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 pub const WM_APP_BG: u32 = WM_APP + 10;
@@ -92,6 +97,7 @@ const WM_APP_DIALOG: u32 = WM_APP + 12;
 const TIMER_TICK: usize = 2;
 const TIMER_CARET: usize = 3;
 const TIMER_IDLE_TRIM: usize = 4;
+const TIMER_POMODORO: usize = 5;
 
 const STRIPS_PER_ROW: usize = 9;
 
@@ -102,6 +108,9 @@ pub enum BgEvent {
     StepBrightness { monitor: (i32, i32), value: Option<f64> },
     BluetoothList { epoch: u64, has_bt: bool, bt_on: bool, devices: Vec<BluetoothItem> },
     BluetoothSetResult { epoch: u64, container: windows::core::GUID, ok: bool },
+    DisplaysList { epoch: u64, monitors: Vec<MonitorDisplayInfo> },
+    NetworkInfo { epoch: u64, has_wifi: bool, wifi_on: bool, snap: NetworkSnapshot },
+    NetworkActionDone { epoch: u64 },
 }
 
 #[derive(Clone, Copy)]
@@ -109,6 +118,7 @@ enum PendingDialog {
     ImportLayout,
     ExportLayout,
     EditorBrowse,
+    EditorBrowseIcon,
 }
 
 #[derive(Clone)]
@@ -116,12 +126,24 @@ enum HitAction {
     TileButton(usize),
     ConnectivityAirplane,
     ConnectivityWifi,
+    ConnectivityWifiMore,
     ConnectivityBluetooth,
     ConnectivityBluetoothMore,
     ConnectivityNetwork,
     MediaKey(u8),
+    MediaFocusApp,
+    MediaNextSource,
     PowerMode(usize),
     Slider { tile_idx: usize, is_brightness: bool, rect: D2D_RECT_F },
+    VolumeMore,
+    BrightnessMore,
+    MicMore,
+    SystemOpenTaskMgr,
+    PomodoroToggle,
+    PomodoroReset,
+    PomodoroPreset(u64),
+    ClipboardClear,
+    ClipboardHistory,
     EditRemove(usize),
     EditOptions(usize),
     EditResize(usize),
@@ -129,6 +151,8 @@ enum HitAction {
     ToolbarAdd,
     ToolbarSmaller,
     ToolbarBigger,
+    ToolbarBlurDown,
+    ToolbarBlurUp,
     ToolbarImport,
     ToolbarExport,
     ToolbarDone,
@@ -138,6 +162,7 @@ enum HitAction {
     MixerRouteOpen(usize),
     MixerRoutePick(Option<String>),
     MixerRouteBack,
+    MixerOpenInputs,
     MixerDone,
     Background,
 }
@@ -148,18 +173,33 @@ impl HitAction {
             (Self::TileButton(a), Self::TileButton(b)) => a == b,
             (Self::ConnectivityAirplane, Self::ConnectivityAirplane)
             | (Self::ConnectivityWifi, Self::ConnectivityWifi)
+            | (Self::ConnectivityWifiMore, Self::ConnectivityWifiMore)
             | (Self::ConnectivityBluetooth, Self::ConnectivityBluetooth)
             | (Self::ConnectivityBluetoothMore, Self::ConnectivityBluetoothMore)
             | (Self::ConnectivityNetwork, Self::ConnectivityNetwork)
+            | (Self::MediaFocusApp, Self::MediaFocusApp)
+            | (Self::MediaNextSource, Self::MediaNextSource)
+            | (Self::VolumeMore, Self::VolumeMore)
+            | (Self::BrightnessMore, Self::BrightnessMore)
+            | (Self::MicMore, Self::MicMore)
+            | (Self::SystemOpenTaskMgr, Self::SystemOpenTaskMgr)
+            | (Self::PomodoroToggle, Self::PomodoroToggle)
+            | (Self::PomodoroReset, Self::PomodoroReset)
+            | (Self::ClipboardClear, Self::ClipboardClear)
+            | (Self::ClipboardHistory, Self::ClipboardHistory)
             | (Self::ToolbarAdd, Self::ToolbarAdd)
             | (Self::ToolbarSmaller, Self::ToolbarSmaller)
             | (Self::ToolbarBigger, Self::ToolbarBigger)
+            | (Self::ToolbarBlurDown, Self::ToolbarBlurDown)
+            | (Self::ToolbarBlurUp, Self::ToolbarBlurUp)
             | (Self::ToolbarImport, Self::ToolbarImport)
             | (Self::ToolbarExport, Self::ToolbarExport)
             | (Self::ToolbarDone, Self::ToolbarDone)
             | (Self::MixerRouteBack, Self::MixerRouteBack)
+            | (Self::MixerOpenInputs, Self::MixerOpenInputs)
             | (Self::MixerDone, Self::MixerDone)
             | (Self::Background, Self::Background) => true,
+            (Self::PomodoroPreset(a), Self::PomodoroPreset(b)) => a == b,
             (Self::MediaKey(a), Self::MediaKey(b)) => a == b,
             (Self::PowerMode(a), Self::PowerMode(b)) => a == b,
             (
@@ -180,6 +220,12 @@ impl HitAction {
             _ => false,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum SheetSliderDrag {
+    Display(usize, D2D_RECT_F),
+    AudioInputGain(D2D_RECT_F),
 }
 
 struct HitItem {
@@ -211,6 +257,7 @@ pub struct Overlay {
 
 struct OverlayInner {
     hwnd: HWND,
+    tray_hwnd: Option<HWND>,
     config: Config,
     visible: bool,
     editing: bool,
@@ -269,6 +316,7 @@ struct OverlayInner {
     media: MediaSnapshot,
     media_art_bmp: Option<ID2D1Bitmap>,
     media_art_key: String,
+    preferred_media_app: Option<String>,
     brightness_level: f64,
     brightness_available: bool,
     brightness_known: bool,
@@ -276,6 +324,8 @@ struct OverlayInner {
     cpu_val: f64,
     ram_val: f64,
     disk_val: f64,
+    gpu_stats: GpuSnapshot,
+    net_speed: (f64, f64),
     vol_level: Option<f64>,
     vol_muted: bool,
     mic_muted: bool,
@@ -290,6 +340,23 @@ struct OverlayInner {
     radios_in_flight: bool,
     media_in_flight: bool,
     brightness_in_flight: bool,
+
+    // Pomodoro timer state (continues running even while overlay is closed!)
+    pomo_duration_secs: u64,
+    pomo_remaining_secs: u64,
+    pomo_running: bool,
+    pomo_end_at: Option<Instant>,
+
+    // Clipboard tile state
+    clipboard_preview: ClipboardPreview,
+    clipboard_cleared_at: Option<Instant>,
+
+    // Slider percentage HUD & keyboard navigation & edit undo
+    slider_hud: Option<(Instant, bool, usize, i32)>, // (at, is_mixer, idx, pct)
+    kbd_focus_tile: Option<usize>,
+    edit_undo: Vec<Vec<TileConfig>>,
+    custom_icon_cache: HashMap<String, Option<ID2D1Bitmap>>,
+    drag_sheet_slider: Option<SheetSliderDrag>,
 
     // Brightness keys state
     brightness_steps: i32,
@@ -339,6 +406,7 @@ impl Overlay {
         let (bg_tx, bg_rx) = mpsc::channel();
         let inner = Box::new(RefCell::new(OverlayInner {
             hwnd: HWND::default(),
+            tray_hwnd: None,
             config,
             visible: false,
             editing: false,
@@ -389,6 +457,7 @@ impl Overlay {
             media: MediaSnapshot::default(),
             media_art_bmp: None,
             media_art_key: String::new(),
+            preferred_media_app: None,
             brightness_level: 0.0,
             brightness_available: true,
             brightness_known: false,
@@ -396,6 +465,8 @@ impl Overlay {
             cpu_val: 0.0,
             ram_val: 0.0,
             disk_val: 0.0,
+            gpu_stats: GpuSnapshot::default(),
+            net_speed: (0.0, 0.0),
             vol_level: None,
             vol_muted: false,
             mic_muted: false,
@@ -410,6 +481,17 @@ impl Overlay {
             radios_in_flight: false,
             media_in_flight: false,
             brightness_in_flight: false,
+            pomo_duration_secs: 25 * 60,
+            pomo_remaining_secs: 25 * 60,
+            pomo_running: false,
+            pomo_end_at: None,
+            clipboard_preview: ClipboardPreview::Empty,
+            clipboard_cleared_at: None,
+            slider_hud: None,
+            kbd_focus_tile: None,
+            edit_undo: Vec::new(),
+            custom_icon_cache: HashMap::new(),
+            drag_sheet_slider: None,
             brightness_steps: 0,
             reading_brightness: false,
             mixer_open: false,
@@ -480,6 +562,10 @@ impl Overlay {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, inner_ptr as isize);
             hwnd
         }
+    }
+
+    pub fn set_tray_hwnd(&mut self, hwnd: HWND) {
+        self.inner.borrow_mut().tray_hwnd = Some(hwnd);
     }
 
     pub fn with_config<R>(&self, f: impl FnOnce(&Config) -> R) -> R {
@@ -693,6 +779,7 @@ impl Drop for Overlay {
                 let _ = KillTimer(self.hwnd, TIMER_TICK);
                 let _ = KillTimer(self.hwnd, TIMER_CARET);
                 let _ = KillTimer(self.hwnd, TIMER_IDLE_TRIM);
+                let _ = KillTimer(self.hwnd, TIMER_POMODORO);
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                 let _ = DestroyWindow(self.hwnd);
             }
@@ -951,13 +1038,17 @@ impl OverlayInner {
         self.media_art_bmp = None;
         self.media_art_key.clear();
         self.app_icon_cache.clear();
+        self.custom_icon_cache.clear();
         self.dragging_tile = None;
         self.dragging_slider = None;
         self.drag_sheet_text = false;
+        self.drag_sheet_slider = None;
         self.mouse_down_action = None;
         self.mouse_down_press_key = None;
         self.hovered_hit_idx = None;
         self.hovered_tooltip = None;
+        self.kbd_focus_tile = None;
+        self.slider_hud = None;
 
         // Release all full-resolution GPU surfaces (~65 MB at 1440p) + D2D caches while keeping
         // the D3D11 device, compiled shaders, and DirectWrite font set warm for instant re-open.
@@ -1115,6 +1206,7 @@ impl OverlayInner {
                 self.media_art_bmp = None;
                 self.media_art_key.clear();
                 self.app_icon_cache.clear();
+                self.custom_icon_cache.clear();
             }
             Ok(())
         }
@@ -1200,8 +1292,18 @@ impl OverlayInner {
         }
     }
 
-    fn prepare_live(&mut self, bounds: RECT) -> bool {
+    fn should_use_live(&self) -> bool {
         if !self.config.live {
+            return false;
+        }
+        if self.config.auto_still_remote && is_remote_session_active() {
+            return false;
+        }
+        true
+    }
+
+    fn prepare_live(&mut self, bounds: RECT) -> bool {
+        if !self.should_use_live() {
             return false;
         }
         let w = (bounds.right - bounds.left).max(1) as u32;
@@ -1379,6 +1481,7 @@ impl OverlayInner {
         self.media_art_bmp = None;
         self.media_art_key.clear();
         self.app_icon_cache.clear();
+        self.custom_icon_cache.clear();
         self.d2d = None;
         self.d3d_ctx = None;
         self.d3d_device = None;
@@ -1630,15 +1733,44 @@ impl OverlayInner {
             let cpu = Stats::cpu();
             let ram = Stats::ram();
             let disk = Stats::disk();
+            let gpu = Stats::gpu();
+            let net = NetSpeed::sample();
             if (cpu * 100.0).round() as i32 != (self.cpu_val * 100.0).round() as i32
                 || (ram * 100.0).round() as i32 != (self.ram_val * 100.0).round() as i32
                 || (disk * 100.0).round() as i32 != (self.disk_val * 100.0).round() as i32
+                || gpu != self.gpu_stats
+                || (net.0 - self.net_speed.0).abs() > 512.0
+                || (net.1 - self.net_speed.1).abs() > 512.0
             {
                 changed = true;
             }
             self.cpu_val = cpu;
             self.ram_val = ram;
             self.disk_val = disk;
+            self.gpu_stats = gpu;
+            self.net_speed = net;
+        }
+        if self.has_tile("clipboard") {
+            let prev = ClipboardTools::peek(self.hwnd);
+            if prev != self.clipboard_preview {
+                self.clipboard_preview = prev;
+                changed = true;
+            }
+            if let Some(at) = self.clipboard_cleared_at {
+                if at.elapsed() >= Duration::from_secs(2) {
+                    self.clipboard_cleared_at = None;
+                    changed = true;
+                }
+            }
+        }
+        if self.has_tile("pomodoro") && self.pomo_running {
+            changed = true;
+        }
+        if let Some((at, _, _, _)) = self.slider_hud {
+            if at.elapsed() >= Duration::from_millis(1200) {
+                self.slider_hud = None;
+                changed = true;
+            }
         }
         if self.has_tile("battery") {
             let bat = Power::battery();
@@ -1683,8 +1815,9 @@ impl OverlayInner {
             self.media_in_flight = true;
             let tx = self.bg_tx.clone();
             let last_key = self.media_art_key.clone();
+            let pref = self.preferred_media_app.clone();
             std::thread::spawn(move || {
-                let snap = Media::snapshot_sync(&last_key);
+                let snap = Media::snapshot_sync(&last_key, pref.as_deref());
                 let _ = tx.send(BgEvent::Media { epoch, snap });
                 post_bg(hwnd_raw);
             });
@@ -1729,6 +1862,43 @@ impl OverlayInner {
                         has_bt: r.has_bt,
                         bt_on: r.bt_on,
                         devices,
+                    });
+                    post_bg(hwnd_raw);
+                });
+            }
+        }
+    }
+
+    fn poll_displays_sheet(&mut self) {
+        let epoch = self.opening_epoch;
+        let tx = self.bg_tx.clone();
+        let hwnd_raw = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let monitors = Brightness::enumerate_monitors_sync();
+            let _ = tx.send(BgEvent::DisplaysList { epoch, monitors });
+            post_bg(hwnd_raw);
+        });
+    }
+
+    fn poll_network_sheet(&mut self) {
+        let epoch = self.opening_epoch;
+        if let Some(ref mut sheet) = self.sheet {
+            if let SheetKind::Network(ref mut net) = sheet.kind {
+                if net.polling {
+                    return;
+                }
+                net.polling = true;
+                net.last_poll = Instant::now();
+                let tx = self.bg_tx.clone();
+                let hwnd_raw = self.hwnd.0 as isize;
+                std::thread::spawn(move || {
+                    let r = Radios::snapshot_sync();
+                    let snap = NetworkController::snapshot_sync();
+                    let _ = tx.send(BgEvent::NetworkInfo {
+                        epoch,
+                        has_wifi: r.has_wifi,
+                        wifi_on: r.wifi_on,
+                        snap,
                     });
                     post_bg(hwnd_raw);
                 });
@@ -1849,6 +2019,41 @@ impl OverlayInner {
                         }
                     }
                     self.poll_bluetooth_sheet();
+                }
+                BgEvent::DisplaysList { epoch, monitors } => {
+                    if epoch != self.opening_epoch || !self.visible {
+                        continue;
+                    }
+                    if let Some(ref mut sheet) = self.sheet {
+                        if let SheetKind::Displays(ref mut disp) = sheet.kind {
+                            disp.loaded = true;
+                            disp.monitors = monitors;
+                            changed = true;
+                        }
+                    }
+                }
+                BgEvent::NetworkInfo { epoch, has_wifi, wifi_on, snap } => {
+                    if epoch != self.opening_epoch || !self.visible {
+                        continue;
+                    }
+                    if let Some(ref mut sheet) = self.sheet {
+                        if let SheetKind::Network(ref mut net) = sheet.kind {
+                            net.polling = false;
+                            net.loaded = true;
+                            net.has_wifi_radio = has_wifi;
+                            net.wifi_on = wifi_on;
+                            net.snap = snap;
+                            net.busy_ssid = None;
+                            changed = true;
+                        }
+                    }
+                }
+                BgEvent::NetworkActionDone { epoch } => {
+                    if epoch != self.opening_epoch || !self.visible {
+                        continue;
+                    }
+                    self.poll_network_sheet();
+                    self.poll_async_tiles(false);
                 }
             }
         }
@@ -2122,6 +2327,182 @@ impl OverlayInner {
         self.mark_dirty();
     }
 
+    fn open_displays(&mut self) {
+        self.sheet = Some(ActiveSheet::new(
+            SheetKind::Displays(DisplaysSheetState::default()),
+            0,
+        ));
+        self.sync_caret_timer(false);
+        self.poll_displays_sheet();
+        self.mark_dirty();
+    }
+
+    fn open_audio_input(&mut self) {
+        let state = AudioInputSheetState {
+            inputs: Audio::inputs(),
+            gain: Audio::mic_volume().unwrap_or(0.5),
+            muted: Audio::muted(1).unwrap_or(false),
+            gain_rect: D2D_RECT_F::default(),
+        };
+        self.sheet = Some(ActiveSheet::new(SheetKind::AudioInput(state), 0));
+        self.sync_caret_timer(false);
+        self.mark_dirty();
+    }
+
+    fn open_network(&mut self) {
+        self.sheet = Some(ActiveSheet::new(
+            SheetKind::Network(NetworkSheetState::default()),
+            0,
+        ));
+        self.sync_caret_timer(false);
+        self.poll_network_sheet();
+        self.mark_dirty();
+    }
+
+    // ---- Pomodoro Timer & Edit Undo & Blur Helpers -------------------------
+
+    fn pomo_remaining_now(&self) -> u64 {
+        if self.pomo_running {
+            if let Some(end) = self.pomo_end_at {
+                let now = Instant::now();
+                if end > now {
+                    return end.duration_since(now).as_secs();
+                }
+                return 0;
+            }
+        }
+        self.pomo_remaining_secs
+    }
+
+    fn pomo_toggle(&mut self) {
+        if self.pomo_running {
+            self.pomo_remaining_secs = self.pomo_remaining_now();
+            self.pomo_running = false;
+            self.pomo_end_at = None;
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_POMODORO);
+            }
+        } else {
+            if self.pomo_remaining_secs == 0 {
+                self.pomo_remaining_secs = self.pomo_duration_secs;
+            }
+            self.pomo_running = true;
+            self.pomo_end_at = Some(Instant::now() + Duration::from_secs(self.pomo_remaining_secs));
+            unsafe {
+                SetTimer(self.hwnd, TIMER_POMODORO, 1000, None);
+            }
+        }
+        self.mark_dirty();
+    }
+
+    fn pomo_reset(&mut self) {
+        self.pomo_running = false;
+        self.pomo_end_at = None;
+        self.pomo_remaining_secs = self.pomo_duration_secs;
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_POMODORO);
+        }
+        self.mark_dirty();
+    }
+
+    fn pomo_set_preset(&mut self, secs: u64) {
+        self.pomo_duration_secs = secs;
+        self.pomo_remaining_secs = secs;
+        if self.pomo_running {
+            self.pomo_end_at = Some(Instant::now() + Duration::from_secs(secs));
+        }
+        self.mark_dirty();
+    }
+
+    fn tick_pomodoro(&mut self) {
+        if !self.pomo_running {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_POMODORO);
+            }
+            return;
+        }
+        let rem = self.pomo_remaining_now();
+        self.pomo_remaining_secs = rem;
+        if rem == 0 {
+            self.pomo_running = false;
+            self.pomo_end_at = None;
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_POMODORO);
+            }
+            play_timer_chime();
+            let mins = self.pomo_duration_secs / 60;
+            self.show_tray_toast("Pomodoro finished", &format!("Your {mins}-minute timer is complete."));
+        }
+        if self.visible {
+            self.mark_dirty();
+        }
+    }
+
+    fn show_tray_toast(&self, title: &str, msg: &str) {
+        let Some(hwnd) = self.tray_hwnd else {
+            return;
+        };
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: 1,
+            uFlags: NIF_INFO,
+            dwInfoFlags: NIIF_INFO,
+            ..Default::default()
+        };
+        let t: Vec<u16> = title.encode_utf16().collect();
+        let nt = t.len().min(nid.szInfoTitle.len() - 1);
+        nid.szInfoTitle[..nt].copy_from_slice(&t[..nt]);
+        let m: Vec<u16> = msg.encode_utf16().collect();
+        let nm = m.len().min(nid.szInfo.len() - 1);
+        nid.szInfo[..nm].copy_from_slice(&m[..nm]);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
+    fn push_undo(&mut self) {
+        self.edit_undo.push(self.config.tiles.clone());
+        if self.edit_undo.len() > 30 {
+            self.edit_undo.remove(0);
+        }
+    }
+
+    fn undo_edit(&mut self) {
+        if let Some(prev) = self.edit_undo.pop() {
+            self.config.tiles = prev;
+            self.config.save();
+            self.rebuild();
+        }
+    }
+
+    fn adjust_blur(&mut self, delta: f64) {
+        self.config.blur = ((self.config.blur + delta) * 10.0).round() / 10.0;
+        self.config.blur = self.config.blur.clamp(0.2, 2.0);
+        self.config.save();
+        if self.showing_live {
+            if let Some(ref mut g) = self.gpu {
+                g.set_blur_strength(self.config.blur);
+            }
+            self.drawn_amount = -1.0; // force live recompose
+        } else {
+            let w = (self.bounds.right - self.bounds.left).max(1) as u32;
+            let h = (self.bounds.bottom - self.bounds.top).max(1) as u32;
+            self.cloak(true);
+            unsafe {
+                let _ = DwmFlush();
+            }
+            let px = capture_screen_bgra(self.bounds);
+            self.cloak(false);
+            self.photograph(&px, w as usize, h as usize);
+            if let Some(ref d2d) = self.d2d {
+                self.plain_bmp = d2d.create_bitmap_bgra(w, h, &px);
+            }
+            self.apply_cpu_lenses();
+        }
+        self.mark_dirty();
+    }
+
     fn open_confirm(&mut self, question: &str, details: Vec<(String, bool)>, action_label: &str, color: &str, width: f32, action: ConfirmAction) {
         self.sheet = Some(ActiveSheet::new(
             SheetKind::Confirm {
@@ -2265,12 +2646,20 @@ impl OverlayInner {
             return;
         }
 
-        // Periodic Bluetooth sheet polling every 2s
+        // Periodic Bluetooth / Network sheet polling
         if let Some(ref sheet) = self.sheet {
-            if let SheetKind::Bluetooth(ref bt) = sheet.kind {
-                if !bt.polling && bt.last_poll.elapsed() >= Duration::from_secs(2) {
-                    self.poll_bluetooth_sheet();
+            match &sheet.kind {
+                SheetKind::Bluetooth(bt) => {
+                    if !bt.polling && bt.last_poll.elapsed() >= Duration::from_secs(2) {
+                        self.poll_bluetooth_sheet();
+                    }
                 }
+                SheetKind::Network(net) => {
+                    if !net.polling && net.last_poll.elapsed() >= Duration::from_secs(4) {
+                        self.poll_network_sheet();
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -2732,7 +3121,16 @@ impl OverlayInner {
 
             let is_simple_button = !matches!(
                 tile.tile_type.as_str(),
-                "connectivity" | "media" | "volume" | "brightness" | "clock" | "calendar" | "system" | "battery"
+                "connectivity"
+                    | "media"
+                    | "volume"
+                    | "brightness"
+                    | "clock"
+                    | "calendar"
+                    | "system"
+                    | "battery"
+                    | "pomodoro"
+                    | "clipboard"
             );
 
             let surface_bg = if is_simple_button {
@@ -2748,18 +3146,30 @@ impl OverlayInner {
             };
 
             d2d.fill_rounded_rect(local_rect, radius, surface_bg);
-            d2d.draw_rounded_border(local_rect, radius, 1.0, None, alpha);
+            if !self.editing && self.kbd_focus_tile == Some(idx) {
+                d2d.draw_rounded_border(
+                    local_rect,
+                    radius,
+                    2.4,
+                    Some(parse_color(Some("#CC0A84FF"), "#0A84FF")),
+                    alpha,
+                );
+            } else {
+                d2d.draw_rounded_border(local_rect, radius, 1.0, None, alpha);
+            }
 
             // Draw tile content
             match tile.tile_type.as_str() {
                 "connectivity" => self.draw_connectivity(d2d, screen_rect, s, alpha, white, glass),
                 "media" => self.draw_now_playing(d2d, tw, th, screen_rect, s, alpha, white, dim, glass),
-                "volume" => self.draw_slider_tile(d2d, idx, false, tw, th, radius, screen_rect, alpha, white),
-                "brightness" => self.draw_slider_tile(d2d, idx, true, tw, th, radius, screen_rect, alpha, white),
+                "volume" => self.draw_slider_tile(d2d, idx, false, tw, th, radius, screen_rect, s, alpha, white),
+                "brightness" => self.draw_slider_tile(d2d, idx, true, tw, th, radius, screen_rect, s, alpha, white),
                 "clock" => self.draw_clock(d2d, tw, th, tile.h, white, dim),
                 "calendar" => self.draw_calendar(d2d, tw, alpha, white, dim),
-                "system" => self.draw_system_stats(d2d, tw, th, alpha, white, dim, glass),
+                "system" => self.draw_system_stats(d2d, tw, th, screen_rect, alpha, white, dim, glass),
                 "battery" => self.draw_battery(d2d, tw, th, screen_rect, s, accent, alpha, white, dim, glass),
+                "pomodoro" => self.draw_pomodoro(d2d, tw, th, tile.w, screen_rect, s, alpha, white, dim, glass),
+                "clipboard" => self.draw_clipboard(d2d, tw, th, tile.w, tile.h, screen_rect, s, alpha, white, dim, glass),
                 _ => {
                     let custom = tile.tile_type == "custom";
                     let name = if custom {
@@ -2785,11 +3195,72 @@ impl OverlayInner {
                         white
                     };
                     let icon_size = if tile.tile_type == "hdr" { 20.0 } else { 30.0 };
+
+                    // Optional custom PNG/ICO/EXE image icon on custom buttons
+                    let custom_bmp = if custom {
+                        if let Some(ref ip) = tile.icon_path {
+                            let exp = crate::system_controls::expand_env(ip);
+                            if !self.custom_icon_cache.contains_key(&exp) {
+                                let loaded = d2d.load_image_file(&exp);
+                                self.custom_icon_cache.insert(exp.clone(), loaded);
+                            }
+                            self.custom_icon_cache.get(&exp).and_then(|o| o.clone())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
                     if tile.w == 1 {
-                        d2d.draw_icon(glyph, icon_size, local_rect, fg);
+                        if let Some(ref bmp) = custom_bmp {
+                            let ir = D2D_RECT_F {
+                                left: (tw - 38.0) * 0.5,
+                                top: (th - 38.0) * 0.5,
+                                right: (tw + 38.0) * 0.5,
+                                bottom: (th + 38.0) * 0.5,
+                            };
+                            if d2d.push_rounded_clip(ir, 9.0).is_some() {
+                                unsafe {
+                                    d2d.dc.DrawBitmap(
+                                        bmp,
+                                        Some(&ir),
+                                        alpha,
+                                        windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_LINEAR,
+                                        None,
+                                        None,
+                                    );
+                                }
+                                d2d.pop_clip();
+                            }
+                        } else {
+                            d2d.draw_icon(glyph, icon_size, local_rect, fg);
+                        }
                     } else {
                         let icon_r = D2D_RECT_F { left: 0.0, top: 0.0, right: ui_const::CELL, bottom: th };
-                        d2d.draw_icon(glyph, icon_size, icon_r, fg);
+                        if let Some(ref bmp) = custom_bmp {
+                            let ir = D2D_RECT_F {
+                                left: (ui_const::CELL - 36.0) * 0.5,
+                                top: (th - 36.0) * 0.5,
+                                right: (ui_const::CELL + 36.0) * 0.5,
+                                bottom: (th + 36.0) * 0.5,
+                            };
+                            if d2d.push_rounded_clip(ir, 8.0).is_some() {
+                                unsafe {
+                                    d2d.dc.DrawBitmap(
+                                        bmp,
+                                        Some(&ir),
+                                        alpha,
+                                        windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_LINEAR,
+                                        None,
+                                        None,
+                                    );
+                                }
+                                d2d.pop_clip();
+                            }
+                        } else {
+                            d2d.draw_icon(glyph, icon_size, icon_r, fg);
+                        }
                         let lbl_col = if on {
                             color_with_alpha(parse_color(Some("#1C1C1E"), "#1C1C1E"), alpha)
                         } else {
@@ -2822,6 +3293,29 @@ impl OverlayInner {
                             cursor_move: false,
                             press_key: Some(press_key),
                         });
+                        // Small `…` badge on Mic off tile to open Quick Audio Input (Mic) switcher!
+                        if tile.tile_type == "mic" {
+                            let bx = tw - 24.0;
+                            let by = th - 24.0;
+                            let badge = D2D_RECT_F { left: bx, top: by, right: bx + 24.0, bottom: by + 24.0 };
+                            d2d.fill_rounded_rect(badge, 12.0, color_with_alpha(parse_color(Some("#E6636366"), "#636366"), alpha));
+                            d2d.draw_rounded_border(badge, 12.0, 1.0, None, alpha);
+                            d2d.draw_icon("\u{E712}", 11.0, badge, white);
+                            let sr = D2D_RECT_F {
+                                left: screen_rect.left + badge.left * s,
+                                top: screen_rect.top + badge.top * s,
+                                right: screen_rect.left + badge.right * s,
+                                bottom: screen_rect.top + badge.bottom * s,
+                            };
+                            self.hits.push(HitItem {
+                                rect: sr,
+                                action: HitAction::MicMore,
+                                tooltip: Some("Microphone switcher & gain".to_string()),
+                                cursor_hand: true,
+                                cursor_move: false,
+                                press_key: Some(2301),
+                            });
+                        }
                     }
                 }
             }
@@ -2888,26 +3382,31 @@ impl OverlayInner {
     }
 
     fn draw_edit_toolbar(&mut self, d2d: &mut D2dRenderer, cx: f32, top_y: f32, s: f32, alpha: f32) {
-        let items: &[(&str, &str, Option<&str>, HitAction)] = &[
-            ("Add a control", "\u{E710}", None, HitAction::ToolbarAdd),
+        let blur_pct = (self.config.blur * 100.0).round() as i32;
+        let blur_less = "Less blur".to_string();
+        let blur_more = format!("More blur ({blur_pct}%)");
+        let items: Vec<(&str, &str, Option<&str>, HitAction)> = vec![
+            ("Add", "\u{E710}", None, HitAction::ToolbarAdd),
             ("Smaller", "\u{E738}", None, HitAction::ToolbarSmaller),
             ("Bigger", "\u{E710}", None, HitAction::ToolbarBigger),
+            (&blur_less, "\u{E738}", None, HitAction::ToolbarBlurDown),
+            (&blur_more, "\u{E710}", None, HitAction::ToolbarBlurUp),
             ("Import", "\u{E896}", None, HitAction::ToolbarImport),
             ("Export", "\u{E898}", None, HitAction::ToolbarExport),
             ("Done", "\u{E73E}", Some("#0A84FF"), HitAction::ToolbarDone),
         ];
         let widths: Vec<f32> = items
             .iter()
-            .map(|(text, _, _, _)| 36.0 + text.len() as f32 * 8.0 + 22.0)
+            .map(|(text, _, _, _)| 34.0 + text.len() as f32 * 7.6 + 18.0)
             .collect();
-        let total_w: f32 = widths.iter().sum::<f32>() + items.len() as f32 * 10.0;
+        let total_w: f32 = widths.iter().sum::<f32>() + items.len() as f32 * 8.0;
         let mut x = cx - total_w * 0.5 * s;
         let white = color_with_alpha(parse_color(Some("#FFFFFF"), "#FFFFFF"), alpha);
         let glass = color_with_alpha(parse_color(Some("#2BFFFFFF"), "#FFFFFF"), alpha);
         let glass_hover = color_with_alpha(parse_color(Some("#40FFFFFF"), "#FFFFFF"), alpha);
 
         for (i, ((text, glyph, col, act), &w)) in items.iter().zip(widths.iter()).enumerate() {
-            x += 5.0 * s;
+            x += 4.0 * s;
             let rect = D2D_RECT_F {
                 left: x,
                 top: top_y,
@@ -2928,14 +3427,14 @@ impl OverlayInner {
             let r = 21.0 * s;
             d2d.fill_rounded_rect(rect, r, bg);
             d2d.draw_rounded_border(rect, r, 1.0 * s, None, alpha);
-            let (tw, _) = d2d.measure_text(text, false, 14.0 * s, W_SEMIBOLD, 400.0, false);
-            let icon_w = 16.0 * s;
-            let gap = 8.0 * s;
+            let (tw, _) = d2d.measure_text(text, false, 13.5 * s, W_SEMIBOLD, 400.0, false);
+            let icon_w = 15.0 * s;
+            let gap = 7.0 * s;
             let content_w = icon_w + gap + tw;
             let start_x = (rect.left + rect.right - content_w) * 0.5;
             d2d.draw_icon(
                 glyph,
-                14.0 * s,
+                13.5 * s,
                 D2D_RECT_F {
                     left: start_x,
                     top: rect.top,
@@ -2947,7 +3446,7 @@ impl OverlayInner {
             d2d.draw_text(
                 text,
                 false,
-                14.0 * s,
+                13.5 * s,
                 W_SEMIBOLD,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -2969,7 +3468,7 @@ impl OverlayInner {
                 cursor_move: false,
                 press_key: Some(5000 + i as u64),
             });
-            x += (w + 5.0) * s;
+            x += (w + 4.0) * s;
         }
     }
 
@@ -2984,6 +3483,7 @@ impl OverlayInner {
     ) {
         // 2x2 UniformGrid with margin 10 inside 184x184 -> each cell is 82x82, pill is 68x68 centered
         let cell_sz = (ui_const::size(2) - 20.0) * 0.5;
+        // First tuple in connectivity defs needs None for more_opt
         let defs = [
             (
                 0,
@@ -2994,7 +3494,7 @@ impl OverlayInner {
                 "#FF9F0A",
                 self.radios.has_any,
                 HitAction::ConnectivityAirplane,
-                false,
+                None,
             ),
             (
                 1,
@@ -3005,7 +3505,7 @@ impl OverlayInner {
                 "#0A84FF",
                 self.radios.has_wifi,
                 HitAction::ConnectivityWifi,
-                false,
+                Some((HitAction::ConnectivityWifiMore, "Network & Wi-Fi", 2098u64)),
             ),
             (
                 0,
@@ -3016,21 +3516,21 @@ impl OverlayInner {
                 "#0A84FF",
                 self.radios.has_bt,
                 HitAction::ConnectivityBluetooth,
-                true,
+                Some((HitAction::ConnectivityBluetoothMore, "Bluetooth devices", 2099u64)),
             ),
             (
                 1,
                 1,
                 "\u{E839}",
-                "Network settings",
+                "Network & Wi-Fi",
                 true,
                 "#30D158",
                 true,
                 HitAction::ConnectivityNetwork,
-                false,
+                None,
             ),
         ];
-        for (i, (c, r, glyph, tip, on, color, avail, act, has_more)) in defs.into_iter().enumerate() {
+        for (i, (c, r, glyph, tip, on, color, avail, act, more_opt)) in defs.into_iter().enumerate() {
             let cx = 10.0 + c as f32 * cell_sz + (cell_sz - 68.0) * 0.5;
             let cy = 10.0 + r as f32 * cell_sz + (cell_sz - 68.0) * 0.5;
             let pill = D2D_RECT_F { left: cx, top: cy, right: cx + 68.0, bottom: cy + 68.0 };
@@ -3059,7 +3559,7 @@ impl OverlayInner {
                     press_key: Some(2000 + i as u64),
                 });
             }
-            if has_more {
+            if let Some((more_act, more_tip, more_pk)) = more_opt {
                 let bx = 10.0 + (c + 1) as f32 * cell_sz - 28.0;
                 let by = 10.0 + (r + 1) as f32 * cell_sz - 28.0;
                 let badge = D2D_RECT_F { left: bx, top: by, right: bx + 28.0, bottom: by + 28.0 };
@@ -3075,11 +3575,11 @@ impl OverlayInner {
                     };
                     self.hits.push(HitItem {
                         rect: sr,
-                        action: HitAction::ConnectivityBluetoothMore,
-                        tooltip: Some("Bluetooth devices".to_string()),
+                        action: more_act,
+                        tooltip: Some(more_tip.to_string()),
                         cursor_hand: true,
                         cursor_move: false,
-                        press_key: Some(2099),
+                        press_key: Some(more_pk),
                     });
                 }
             }
@@ -3159,6 +3659,74 @@ impl OverlayInner {
             );
         }
 
+        // Click art / title area to focus the playing app
+        if !self.editing && self.media.active && !self.media.source_app_id.is_empty() {
+            let focus_r = D2D_RECT_F {
+                left: tile_screen.left + 16.0 * s,
+                top: tile_screen.top + 16.0 * s,
+                right: tile_screen.left + (tw - 16.0) * s,
+                bottom: tile_screen.top + (th - 52.0) * s,
+            };
+            self.hits.push(HitItem {
+                rect: focus_r,
+                action: HitAction::MediaFocusApp,
+                tooltip: Some(format!("Open {}", self.media.source_name)),
+                cursor_hand: true,
+                cursor_move: false,
+                press_key: None,
+            });
+        }
+
+        // Source switcher pill at top-right when multiple media sessions are active
+        if self.media.sessions.len() > 1 {
+            let cur_idx = self
+                .media
+                .sessions
+                .iter()
+                .position(|(id, _)| id == &self.media.source_app_id)
+                .unwrap_or(0);
+            let short_name: String = self.media.source_name.chars().take(7).collect();
+            let lbl = format!("{short_name} {}/{}", cur_idx + 1, self.media.sessions.len());
+            let (lw, _) = d2d.measure_text(&lbl, false, 11.0, W_SEMIBOLD, tw - 92.0, false);
+            let pw = (lw + 18.0).min(tw - 88.0).max(58.0);
+            let pill = D2D_RECT_F {
+                left: tw - 18.0 - pw,
+                top: 22.0,
+                right: tw - 18.0,
+                bottom: 46.0,
+            };
+            d2d.fill_rounded_rect(pill, 12.0, glass);
+            d2d.draw_rounded_border(pill, 12.0, 1.0, None, alpha);
+            d2d.draw_text(
+                &lbl,
+                false,
+                11.0,
+                W_SEMIBOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+                true,
+                D2D_RECT_F { left: pill.left + 6.0, top: pill.top, right: pill.right - 6.0, bottom: pill.bottom },
+                white,
+            );
+            if !self.editing {
+                let sr = D2D_RECT_F {
+                    left: tile_screen.left + pill.left * s,
+                    top: tile_screen.top + pill.top * s,
+                    right: tile_screen.left + pill.right * s,
+                    bottom: tile_screen.top + pill.bottom * s,
+                };
+                self.hits.push(HitItem {
+                    rect: sr,
+                    action: HitAction::MediaNextSource,
+                    tooltip: Some("Switch media source".to_string()),
+                    cursor_hand: true,
+                    cursor_move: false,
+                    press_key: Some(2150),
+                });
+            }
+        }
+
         // Bottom controls: Prev, Play/Pause, Next (each 48x36)
         let play_glyph = if self.media.playing { "\u{F8AE}" } else { "\u{F5B0}" };
         let btns = [
@@ -3168,7 +3736,7 @@ impl OverlayInner {
         ];
         let total_w = 48.0 * 3.0;
         let start_x = (tw - total_w) * 0.5;
-        let cy = th - 14.0 - 36.0;
+        let cy = th - 18.0 - 36.0;
         for (i, (g, sz, vk)) in btns.into_iter().enumerate() {
             let r = D2D_RECT_F {
                 left: start_x + i as f32 * 48.0,
@@ -3194,6 +3762,37 @@ impl OverlayInner {
                 });
             }
         }
+
+        // Subtle progress bar along the bottom when timeline info is available
+        if self.media.active && self.media.timeline_end_ms > 0 {
+            let extra = if self.media.playing {
+                self.media.timeline_at.elapsed().as_millis() as u64
+            } else {
+                0
+            };
+            let pos = (self.media.timeline_pos_ms + extra).min(self.media.timeline_end_ms);
+            let frac = (pos as f32 / self.media.timeline_end_ms as f32).clamp(0.0, 1.0);
+            let bar_x = 22.0;
+            let bar_w = tw - 44.0;
+            let bar_y = th - 11.0;
+            d2d.fill_rounded_rect(
+                D2D_RECT_F { left: bar_x, top: bar_y, right: bar_x + bar_w, bottom: bar_y + 3.0 },
+                1.5,
+                color_with_alpha(glass, 0.7),
+            );
+            if frac > 0.005 {
+                d2d.fill_rounded_rect(
+                    D2D_RECT_F {
+                        left: bar_x,
+                        top: bar_y,
+                        right: bar_x + (bar_w * frac).max(3.0),
+                        bottom: bar_y + 3.0,
+                    },
+                    1.5,
+                    color_with_alpha(white, 0.85),
+                );
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3206,6 +3805,7 @@ impl OverlayInner {
         th: f32,
         radius: f32,
         tile_screen: D2D_RECT_F,
+        s: f32,
         alpha: f32,
         white: D2D1_COLOR_F,
     ) {
@@ -3269,6 +3869,31 @@ impl OverlayInner {
         };
         d2d.draw_icon(glyph, 28.0, icon_r, icon_color);
 
+        // Live percentage pill readout while dragging/scrolling this slider
+        if let Some((at, false, idx, pct)) = self.slider_hud {
+            if idx == tile_idx && at.elapsed() < Duration::from_millis(1200) {
+                let hud_r = D2D_RECT_F {
+                    left: (tw - 52.0) * 0.5,
+                    top: 38.0,
+                    right: (tw + 52.0) * 0.5,
+                    bottom: 60.0,
+                };
+                d2d.fill_rounded_rect(hud_r, 11.0, color_with_alpha(parse_color(Some("#CC1C1C1E"), "#1C1C1E"), alpha));
+                d2d.draw_text(
+                    &format!("{pct}%"),
+                    false,
+                    12.0,
+                    W_SEMIBOLD,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    false,
+                    false,
+                    hud_r,
+                    white,
+                );
+            }
+        }
+
         if !self.editing {
             self.hits.push(HitItem {
                 rect: tile_screen,
@@ -3281,6 +3906,39 @@ impl OverlayInner {
                 cursor_hand: true,
                 cursor_move: false,
                 press_key: None,
+            });
+
+            // Centered top `…` badge inside the slider pill: Volume -> Mixer, Brightness -> Multi-monitor displays
+            let badge = D2D_RECT_F {
+                left: (tw - 28.0) * 0.5,
+                top: 10.0,
+                right: (tw + 28.0) * 0.5,
+                bottom: 30.0,
+            };
+            d2d.fill_rounded_rect(badge, 10.0, color_with_alpha(parse_color(Some("#A03A3A3C"), "#3A3A3C"), alpha));
+            d2d.draw_rounded_border(badge, 10.0, 1.0, None, alpha);
+            d2d.draw_icon("\u{E712}", 10.0, badge, white);
+            let sr = D2D_RECT_F {
+                left: tile_screen.left + badge.left * s,
+                top: tile_screen.top + badge.top * s,
+                right: tile_screen.left + badge.right * s,
+                bottom: tile_screen.top + badge.bottom * s,
+            };
+            self.hits.push(HitItem {
+                rect: sr,
+                action: if is_brightness {
+                    HitAction::BrightnessMore
+                } else {
+                    HitAction::VolumeMore
+                },
+                tooltip: Some(if is_brightness {
+                    "All displays brightness".to_string()
+                } else {
+                    "Volume mixer & outputs".to_string()
+                }),
+                cursor_hand: true,
+                cursor_move: false,
+                press_key: Some(if is_brightness { 2302 } else { 2303 }),
             });
         }
     }
@@ -3428,25 +4086,28 @@ impl OverlayInner {
 
     #[allow(clippy::too_many_arguments)]
     fn draw_system_stats(
-        &self,
+        &mut self,
         d2d: &D2dRenderer,
         tw: f32,
         th: f32,
+        tile_screen: D2D_RECT_F,
         alpha: f32,
         white: D2D1_COLOR_F,
         dim: D2D1_COLOR_F,
         glass: D2D1_COLOR_F,
     ) {
-        let bar_w = tw - 40.0;
+        let wide = tw > 260.0;
+        let left_w = if wide { (tw - 60.0) * 0.5 } else { tw - 40.0 };
         let rows = [
             ("CPU", "#30D158", self.cpu_val),
             ("Memory", "#0A84FF", self.ram_val),
             ("Disk", "#FF9F0A", self.disk_val),
         ];
         let row_h = 40.0;
-        let mut y = (th - row_h * 3.0 + 12.0) * 0.5;
+        let start_y = (th - row_h * 3.0 + 12.0) * 0.5;
+        let mut y = start_y;
         for (name, hex, val) in rows {
-            let head = D2D_RECT_F { left: 20.0, top: y, right: tw - 20.0, bottom: y + 16.0 };
+            let head = D2D_RECT_F { left: 20.0, top: y, right: 20.0 + left_w, bottom: y + 16.0 };
             d2d.draw_text(
                 name,
                 false,
@@ -3472,12 +4133,451 @@ impl OverlayInner {
                 head,
                 dim,
             );
-            let track = D2D_RECT_F { left: 20.0, top: y + 21.0, right: 20.0 + bar_w, bottom: y + 28.0 };
+            let track = D2D_RECT_F { left: 20.0, top: y + 21.0, right: 20.0 + left_w, bottom: y + 28.0 };
             d2d.fill_rounded_rect(track, 3.5, glass);
-            let fw = (val as f32 * bar_w).max(7.0).min(bar_w);
+            let fw = (val as f32 * left_w).max(7.0).min(left_w);
             let fill = D2D_RECT_F { left: 20.0, top: y + 21.0, right: 20.0 + fw, bottom: y + 28.0 };
             d2d.fill_rounded_rect(fill, 3.5, color_with_alpha(parse_color(Some(hex), hex), alpha));
             y += row_h;
+        }
+
+        // 4x2 wide column: GPU (+ temp), VRAM, and Network up/down speeds!
+        if wide {
+            let rx = 20.0 + left_w + 20.0;
+            let mut ry = start_y;
+
+            // Row 1: GPU usage + temperature
+            let gpu_pct = self.gpu_stats.util_pct.unwrap_or(0) as f32 / 100.0;
+            let gpu_right = match (self.gpu_stats.util_pct, self.gpu_stats.temp_c) {
+                (Some(u), Some(t)) => format!("{u}% \u{2022} {t}\u{00B0}C"),
+                (Some(u), None) => format!("{u}%"),
+                (None, Some(t)) => format!("{t}\u{00B0}C"),
+                (None, None) => "N/A".to_string(),
+            };
+            let head1 = D2D_RECT_F { left: rx, top: ry, right: rx + left_w, bottom: ry + 16.0 };
+            d2d.draw_text("GPU", false, 13.0, W_SEMIBOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, false, head1, white);
+            d2d.draw_text(&gpu_right, false, 12.5, W_SEMIBOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, false, head1, dim);
+            let tr1 = D2D_RECT_F { left: rx, top: ry + 21.0, right: rx + left_w, bottom: ry + 28.0 };
+            d2d.fill_rounded_rect(tr1, 3.5, glass);
+            let fw1 = (gpu_pct * left_w).max(7.0).min(left_w);
+            d2d.fill_rounded_rect(
+                D2D_RECT_F { left: rx, top: ry + 21.0, right: rx + fw1, bottom: ry + 28.0 },
+                3.5,
+                color_with_alpha(parse_color(Some("#BF5AF2"), "#BF5AF2"), alpha),
+            );
+            ry += row_h;
+
+            // Row 2: VRAM
+            let vram_frac = if self.gpu_stats.vram_total_mb > 0 {
+                (self.gpu_stats.vram_used_mb as f32 / self.gpu_stats.vram_total_mb as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let vram_txt = if self.gpu_stats.vram_total_mb > 0 {
+                format!(
+                    "{:.1}/{:.0} GB",
+                    self.gpu_stats.vram_used_mb as f64 / 1024.0,
+                    self.gpu_stats.vram_total_mb as f64 / 1024.0
+                )
+            } else {
+                "N/A".to_string()
+            };
+            let head2 = D2D_RECT_F { left: rx, top: ry, right: rx + left_w, bottom: ry + 16.0 };
+            d2d.draw_text("VRAM", false, 13.0, W_SEMIBOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, false, head2, white);
+            d2d.draw_text(&vram_txt, false, 12.5, W_SEMIBOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, false, head2, dim);
+            let tr2 = D2D_RECT_F { left: rx, top: ry + 21.0, right: rx + left_w, bottom: ry + 28.0 };
+            d2d.fill_rounded_rect(tr2, 3.5, glass);
+            let fw2 = (vram_frac * left_w).max(7.0).min(left_w);
+            d2d.fill_rounded_rect(
+                D2D_RECT_F { left: rx, top: ry + 21.0, right: rx + fw2, bottom: ry + 28.0 },
+                3.5,
+                color_with_alpha(parse_color(Some("#64D2FF"), "#64D2FF"), alpha),
+            );
+            ry += row_h;
+
+            // Row 3: Network Down / Up
+            let head3 = D2D_RECT_F { left: rx, top: ry, right: rx + left_w, bottom: ry + 16.0 };
+            d2d.draw_text("Network", false, 13.0, W_SEMIBOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, false, head3, white);
+            let net_txt = format!(
+                "\u{2193} {}   \u{2191} {}",
+                NetSpeed::format_rate(self.net_speed.0),
+                NetSpeed::format_rate(self.net_speed.1)
+            );
+            d2d.draw_text(
+                &net_txt,
+                false,
+                12.0,
+                W_SEMIBOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+                true,
+                D2D_RECT_F { left: rx, top: ry + 17.0, right: rx + left_w, bottom: ry + 34.0 },
+                color_with_alpha(parse_color(Some("#30D158"), "#30D158"), alpha),
+            );
+        }
+
+        if !self.editing {
+            self.hits.push(HitItem {
+                rect: tile_screen,
+                action: HitAction::SystemOpenTaskMgr,
+                tooltip: Some("Open Task Manager".to_string()),
+                cursor_hand: true,
+                cursor_move: false,
+                press_key: None,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_pomodoro(
+        &mut self,
+        d2d: &mut D2dRenderer,
+        tw: f32,
+        th: f32,
+        tile_w: i32,
+        tile_screen: D2D_RECT_F,
+        s: f32,
+        alpha: f32,
+        white: D2D1_COLOR_F,
+        dim: D2D1_COLOR_F,
+        glass: D2D1_COLOR_F,
+    ) {
+        let rem = self.pomo_remaining_now();
+        let dur = self.pomo_duration_secs.max(1);
+        let frac = (rem as f32 / dur as f32).clamp(0.0, 1.0);
+        let mins = rem / 60;
+        let secs = rem % 60;
+        let ring_col = if self.pomo_running {
+            color_with_alpha(parse_color(Some("#FF9F0A"), "#FF9F0A"), alpha)
+        } else {
+            color_with_alpha(parse_color(Some("#64D2FF"), "#64D2FF"), alpha)
+        };
+
+        if tile_w == 1 {
+            // Compact 1x1 Pomodoro ring + countdown
+            d2d.draw_progress_ring(tw * 0.5, th * 0.5, 31.0, 4.5, frac, glass, ring_col);
+            let txt = if self.pomo_running || rem < dur {
+                format!("{mins:02}:{secs:02}")
+            } else {
+                format!("{mins}m")
+            };
+            d2d.draw_text(
+                &txt,
+                true,
+                16.0,
+                W_SEMIBOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+                false,
+                D2D_RECT_F { left: 4.0, top: 0.0, right: tw - 4.0, bottom: th },
+                white,
+            );
+            if !self.editing {
+                self.hits.push(HitItem {
+                    rect: tile_screen,
+                    action: HitAction::PomodoroToggle,
+                    tooltip: Some(if self.pomo_running { "Pause timer" } else { "Start timer" }.to_string()),
+                    cursor_hand: true,
+                    cursor_move: false,
+                    press_key: Some(2400),
+                });
+            }
+            return;
+        }
+
+        // 2x2 Pomodoro widget: ring + countdown + presets (5m / 15m / 25m) + Play/Pause & Reset
+        let ring_cx = tw * 0.5;
+        let ring_cy = 62.0;
+        d2d.draw_progress_ring(ring_cx, ring_cy, 44.0, 5.5, frac, glass, ring_col);
+        let time_str = format!("{mins:02}:{secs:02}");
+        d2d.draw_text(
+            &time_str,
+            true,
+            23.0,
+            W_MEDIUM,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            false,
+            D2D_RECT_F { left: 16.0, top: ring_cy - 18.0, right: tw - 16.0, bottom: ring_cy + 14.0 },
+            white,
+        );
+        d2d.draw_text(
+            if self.pomo_running { "Running" } else { "Focus" },
+            false,
+            10.5,
+            W_SEMIBOLD,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            false,
+            D2D_RECT_F { left: 16.0, top: ring_cy + 11.0, right: tw - 16.0, bottom: ring_cy + 26.0 },
+            dim,
+        );
+
+        // Preset pills: 5m, 15m, 25m
+        let presets: &[(u64, &str)] = &[(5 * 60, "5m"), (15 * 60, "15m"), (25 * 60, "25m")];
+        let pw = 44.0;
+        let gap = 6.0;
+        let start_x = (tw - (pw * 3.0 + gap * 2.0)) * 0.5;
+        let py = 114.0;
+        for (i, &(psec, plbl)) in presets.iter().enumerate() {
+            let pr = D2D_RECT_F {
+                left: start_x + i as f32 * (pw + gap),
+                top: py,
+                right: start_x + i as f32 * (pw + gap) + pw,
+                bottom: py + 24.0,
+            };
+            let active = self.pomo_duration_secs == psec;
+            d2d.fill_rounded_rect(pr, 12.0, if active { ring_col } else { glass });
+            d2d.draw_text(
+                plbl,
+                false,
+                11.0,
+                W_SEMIBOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+                false,
+                pr,
+                white,
+            );
+            if !self.editing {
+                self.hits.push(HitItem {
+                    rect: D2D_RECT_F {
+                        left: tile_screen.left + pr.left * s,
+                        top: tile_screen.top + pr.top * s,
+                        right: tile_screen.left + pr.right * s,
+                        bottom: tile_screen.top + pr.bottom * s,
+                    },
+                    action: HitAction::PomodoroPreset(psec),
+                    tooltip: None,
+                    cursor_hand: true,
+                    cursor_move: false,
+                    press_key: Some(2410 + i as u64),
+                });
+            }
+        }
+
+        // Play/Pause + Reset buttons along bottom
+        let by = 144.0;
+        let play_r = D2D_RECT_F { left: 22.0, top: by, right: tw - 66.0, bottom: by + 28.0 };
+        let reset_r = D2D_RECT_F { left: tw - 60.0, top: by, right: tw - 22.0, bottom: by + 28.0 };
+        d2d.fill_rounded_rect(play_r, 14.0, ring_col);
+        d2d.draw_text(
+            if self.pomo_running { "Pause" } else { "Start" },
+            false,
+            12.0,
+            W_SEMIBOLD,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            false,
+            play_r,
+            white,
+        );
+        d2d.fill_rounded_rect(reset_r, 14.0, glass);
+        d2d.draw_icon("\u{E72C}", 13.0, reset_r, white);
+        if !self.editing {
+            self.hits.push(HitItem {
+                rect: D2D_RECT_F {
+                    left: tile_screen.left + play_r.left * s,
+                    top: tile_screen.top + play_r.top * s,
+                    right: tile_screen.left + play_r.right * s,
+                    bottom: tile_screen.top + play_r.bottom * s,
+                },
+                action: HitAction::PomodoroToggle,
+                tooltip: None,
+                cursor_hand: true,
+                cursor_move: false,
+                press_key: Some(2401),
+            });
+            self.hits.push(HitItem {
+                rect: D2D_RECT_F {
+                    left: tile_screen.left + reset_r.left * s,
+                    top: tile_screen.top + reset_r.top * s,
+                    right: tile_screen.left + reset_r.right * s,
+                    bottom: tile_screen.top + reset_r.bottom * s,
+                },
+                action: HitAction::PomodoroReset,
+                tooltip: Some("Reset timer".to_string()),
+                cursor_hand: true,
+                cursor_move: false,
+                press_key: Some(2402),
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_clipboard(
+        &mut self,
+        d2d: &mut D2dRenderer,
+        tw: f32,
+        th: f32,
+        tile_w: i32,
+        tile_h: i32,
+        tile_screen: D2D_RECT_F,
+        s: f32,
+        alpha: f32,
+        white: D2D1_COLOR_F,
+        dim: D2D1_COLOR_F,
+        glass: D2D1_COLOR_F,
+    ) {
+        let just_cleared = self
+            .clipboard_cleared_at
+            .map(|t| t.elapsed() < Duration::from_secs(2))
+            .unwrap_or(false);
+        let accent = if just_cleared {
+            color_with_alpha(parse_color(Some("#30D158"), "#30D158"), alpha)
+        } else {
+            color_with_alpha(parse_color(Some("#64D2FF"), "#64D2FF"), alpha)
+        };
+
+        if tile_h == 1 {
+            // 1x1 or 2x1 compact Clipboard clear button + `…` badge for Win+V history
+            let glyph = if just_cleared { "\u{E73E}" } else { "\u{E77F}" };
+            if tile_w == 1 {
+                d2d.draw_icon(glyph, 28.0, D2D_RECT_F { left: 0.0, top: 0.0, right: tw, bottom: th }, accent);
+            } else {
+                d2d.draw_icon(glyph, 26.0, D2D_RECT_F { left: 0.0, top: 0.0, right: ui_const::CELL, bottom: th }, accent);
+                d2d.draw_text(
+                    if just_cleared { "Cleared" } else { "Clear clip" },
+                    false,
+                    14.0,
+                    W_SEMIBOLD,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    false,
+                    true,
+                    D2D_RECT_F { left: ui_const::CELL, top: 0.0, right: tw - 26.0, bottom: th },
+                    white,
+                );
+            }
+            if !self.editing {
+                self.hits.push(HitItem {
+                    rect: tile_screen,
+                    action: HitAction::ClipboardClear,
+                    tooltip: Some("Clear clipboard".to_string()),
+                    cursor_hand: true,
+                    cursor_move: false,
+                    press_key: Some(2450),
+                });
+                let badge = D2D_RECT_F { left: tw - 24.0, top: th - 24.0, right: tw, bottom: th };
+                d2d.fill_rounded_rect(badge, 12.0, color_with_alpha(parse_color(Some("#E6636366"), "#636366"), alpha));
+                d2d.draw_rounded_border(badge, 12.0, 1.0, None, alpha);
+                d2d.draw_icon("\u{E712}", 11.0, badge, white);
+                self.hits.push(HitItem {
+                    rect: D2D_RECT_F {
+                        left: tile_screen.left + badge.left * s,
+                        top: tile_screen.top + badge.top * s,
+                        right: tile_screen.left + badge.right * s,
+                        bottom: tile_screen.top + badge.bottom * s,
+                    },
+                    action: HitAction::ClipboardHistory,
+                    tooltip: Some("Clipboard history (Win+V)".to_string()),
+                    cursor_hand: true,
+                    cursor_move: false,
+                    press_key: Some(2451),
+                });
+            }
+            return;
+        }
+
+        // 2x2 Clipboard tile: Header + latest snippet + Clear & Win+V buttons
+        d2d.draw_icon("\u{E77F}", 18.0, D2D_RECT_F { left: 18.0, top: 18.0, right: 40.0, bottom: 40.0 }, accent);
+        d2d.draw_text(
+            "Clipboard",
+            false,
+            13.0,
+            W_SEMIBOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            true,
+            D2D_RECT_F { left: 44.0, top: 18.0, right: tw - 18.0, bottom: 40.0 },
+            white,
+        );
+        let snippet = if just_cleared {
+            "Clipboard cleared.".to_string()
+        } else {
+            match &self.clipboard_preview {
+                ClipboardPreview::Empty => "Clipboard is empty.".to_string(),
+                ClipboardPreview::Text(t) => t.clone(),
+                ClipboardPreview::Image => "Image copied to clipboard.".to_string(),
+                ClipboardPreview::Files => "Files copied to clipboard.".to_string(),
+            }
+        };
+        d2d.draw_text(
+            &snippet,
+            false,
+            12.0,
+            W_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+            true,
+            true,
+            D2D_RECT_F { left: 18.0, top: 48.0, right: tw - 18.0, bottom: th - 54.0 },
+            dim,
+        );
+
+        let by = th - 46.0;
+        let clear_r = D2D_RECT_F { left: 18.0, top: by, right: tw * 0.5 - 4.0, bottom: by + 30.0 };
+        let hist_r = D2D_RECT_F { left: tw * 0.5 + 4.0, top: by, right: tw - 18.0, bottom: by + 30.0 };
+        d2d.fill_rounded_rect(clear_r, 15.0, if just_cleared { accent } else { glass });
+        d2d.draw_text(
+            if just_cleared { "Cleared" } else { "Clear" },
+            false,
+            12.0,
+            W_SEMIBOLD,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            false,
+            clear_r,
+            white,
+        );
+        d2d.fill_rounded_rect(hist_r, 15.0, color_with_alpha(parse_color(Some("#0A84FF"), "#0A84FF"), alpha));
+        d2d.draw_text(
+            "History",
+            false,
+            12.0,
+            W_SEMIBOLD,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            false,
+            hist_r,
+            white,
+        );
+        if !self.editing {
+            self.hits.push(HitItem {
+                rect: D2D_RECT_F {
+                    left: tile_screen.left + clear_r.left * s,
+                    top: tile_screen.top + clear_r.top * s,
+                    right: tile_screen.left + clear_r.right * s,
+                    bottom: tile_screen.top + clear_r.bottom * s,
+                },
+                action: HitAction::ClipboardClear,
+                tooltip: Some("Clear clipboard".to_string()),
+                cursor_hand: true,
+                cursor_move: false,
+                press_key: Some(2452),
+            });
+            self.hits.push(HitItem {
+                rect: D2D_RECT_F {
+                    left: tile_screen.left + hist_r.left * s,
+                    top: tile_screen.top + hist_r.top * s,
+                    right: tile_screen.left + hist_r.right * s,
+                    bottom: tile_screen.top + hist_r.bottom * s,
+                },
+                action: HitAction::ClipboardHistory,
+                tooltip: Some("Open Windows clipboard history (Win+V)".to_string()),
+                cursor_hand: true,
+                cursor_move: false,
+                press_key: Some(2453),
+            });
         }
     }
 
@@ -3863,6 +4963,31 @@ impl OverlayInner {
                 );
             }
 
+            // Live percentage pill readout while dragging/scrolling this mixer strip
+            if let Some((at, true, hidx, pct)) = self.slider_hud {
+                if hidx == i && at.elapsed() < Duration::from_millis(1200) {
+                    let hud_r = D2D_RECT_F {
+                        left: (sr.left + sr.right - 52.0 * s) * 0.5,
+                        top: sr.top + 14.0 * s,
+                        right: (sr.left + sr.right + 52.0 * s) * 0.5,
+                        bottom: sr.top + 36.0 * s,
+                    };
+                    d2d.fill_rounded_rect(hud_r, 11.0 * s, color_with_alpha(parse_color(Some("#CC1C1C1E"), "#1C1C1E"), alpha));
+                    d2d.draw_text(
+                        &format!("{pct}%"),
+                        false,
+                        12.0 * s,
+                        W_SEMIBOLD,
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                        false,
+                        false,
+                        hud_r,
+                        white,
+                    );
+                }
+            }
+
             self.hits.push(HitItem {
                 rect: *sr,
                 action: HitAction::MixerSlider { strip_idx: i, rect: *sr },
@@ -3966,15 +5091,35 @@ impl OverlayInner {
             }
         }
 
-        // Done pill at bottom
+        // Inputs (Mic) & Done pills at bottom of Mixer
         let strip_rows = (self.mixer_strips.len().max(1) + STRIPS_PER_ROW - 1) / STRIPS_PER_ROW;
         let done_y = top_y + (title_h + chips_h + strip_rows as f32 * strip_h + 14.0) * s;
-        let done_r = D2D_RECT_F {
-            left: (self.screen_w - 130.0 * s) * 0.5,
+        let total_btn_w = (150.0 + 12.0 + 130.0) * s;
+        let start_bx = (self.screen_w - total_btn_w) * 0.5;
+        let inputs_r = D2D_RECT_F {
+            left: start_bx,
             top: done_y,
-            right: (self.screen_w + 130.0 * s) * 0.5,
+            right: start_bx + 150.0 * s,
             bottom: done_y + 42.0 * s,
         };
+        let done_r = D2D_RECT_F {
+            left: inputs_r.right + 12.0 * s,
+            top: done_y,
+            right: inputs_r.right + (12.0 + 130.0) * s,
+            bottom: done_y + 42.0 * s,
+        };
+        d2d.fill_rounded_rect(inputs_r, 21.0 * s, if point_in_rect(self.mouse, inputs_r) { glass_hover } else { glass });
+        d2d.draw_rounded_border(inputs_r, 21.0 * s, 1.0 * s, None, alpha);
+        d2d.draw_text("Mic / Inputs", false, 14.0 * s, W_SEMIBOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, false, inputs_r, white);
+        self.hits.push(HitItem {
+            rect: inputs_r,
+            action: HitAction::MixerOpenInputs,
+            tooltip: Some("Switch microphone & input gain".to_string()),
+            cursor_hand: true,
+            cursor_move: false,
+            press_key: None,
+        });
+
         d2d.fill_rounded_rect(done_r, 21.0 * s, if point_in_rect(self.mouse, done_r) { glass_hover } else { glass });
         d2d.draw_rounded_border(done_r, 21.0 * s, 1.0 * s, None, alpha);
         d2d.draw_text("Done", false, 14.0 * s, W_SEMIBOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, false, done_r, white);
@@ -4020,6 +5165,9 @@ impl OverlayInner {
             self.drag_sheet_text = false;
             changed = true;
         }
+        if self.drag_sheet_slider.take().is_some() {
+            changed = true;
+        }
         self.mouse_down_action = None;
         if let Some(pk) = self.mouse_down_press_key.take() {
             let cur = self.press_anims.get(&pk).map(|a| a.value()).unwrap_or(1.0);
@@ -4051,6 +5199,12 @@ impl OverlayInner {
         // Active slider drag
         if let Some((is_mixer, idx, rect)) = self.dragging_slider {
             self.apply_slider_y(is_mixer, idx, rect, pt.1);
+            return;
+        }
+
+        // Active horizontal slider drag inside Displays or AudioInput sheet
+        if let Some(drag) = self.drag_sheet_slider {
+            self.apply_sheet_slider_x(drag, pt.0);
             return;
         }
 
@@ -4122,12 +5276,66 @@ impl OverlayInner {
         }
     }
 
+    fn apply_sheet_slider_x(&mut self, drag: SheetSliderDrag, x: f32) {
+        match drag {
+            SheetSliderDrag::Display(mi, rect) => {
+                let w = (rect.right - rect.left).max(1.0);
+                let level = ((x - rect.left) / w).clamp(0.0, 1.0) as f64;
+                let mut targets: Vec<(i32, i32)> = Vec::new();
+                if let Some(ref mut sheet) = self.sheet {
+                    if let SheetKind::Displays(ref mut disp) = sheet.kind {
+                        if disp.sync_all {
+                            for m in &mut disp.monitors {
+                                if m.brightness.is_some() {
+                                    m.brightness = Some(level);
+                                    targets.push(m.midpoint);
+                                }
+                            }
+                        } else if let Some(m) = disp.monitors.get_mut(mi) {
+                            if m.brightness.is_some() {
+                                m.brightness = Some(level);
+                                targets.push(m.midpoint);
+                            }
+                        }
+                    }
+                }
+                for pt in targets {
+                    Brightness::set(pt.0, pt.1, level);
+                    if pt == self.monitor_point {
+                        self.brightness_touched = true;
+                        self.brightness_level = level;
+                    }
+                }
+                self.mark_dirty();
+            }
+            SheetSliderDrag::AudioInputGain(rect) => {
+                let w = (rect.right - rect.left).max(1.0);
+                let level = ((x - rect.left) / w).clamp(0.0, 1.0) as f64;
+                Audio::set_mic_volume(level);
+                if level > 0.0 {
+                    self.mic_muted = false;
+                }
+                if let Some(ref mut sheet) = self.sheet {
+                    if let SheetKind::AudioInput(ref mut ai) = sheet.kind {
+                        ai.gain = level;
+                        if level > 0.0 {
+                            ai.muted = false;
+                        }
+                    }
+                }
+                self.mark_dirty();
+            }
+        }
+    }
+
     fn on_lbutton_down(&mut self, pt: (f32, f32)) {
         self.mouse = pt;
+        self.kbd_focus_tile = None;
         // Modal sheet intercepts all clicks
         if self.sheet.is_some() {
             let mut focused_editor = false;
             let mut start_text_drag = false;
+            let mut start_sheet_slider = None;
             if let Some(ref mut sheet) = self.sheet {
                 let in_card = point_in_rect(pt, sheet.card_rect);
                 sheet.mouse_down_outside = !in_card;
@@ -4147,21 +5355,46 @@ impl OverlayInner {
                     .find(|h| point_in_rect(pt, h.rect))
                     .map(|h| h.action.clone());
                 sheet.mouse_down_action = hit.clone();
-                if let Some(SheetClickAction::EditorFocusField(fi)) = hit {
-                    if let (SheetKind::Editor(ref mut ed), Some(ref d2d)) = (&mut sheet.kind, &self.d2d) {
-                        ed.focus_field(Some(fi));
-                        focused_editor = true;
-                        if let Some(tb) = ed.active_box_mut() {
-                            let pos = tb.hit_test_x(d2d, pt.0);
-                            tb.caret = pos;
-                            tb.anchor = pos;
-                            tb.blink_epoch = Instant::now();
-                            start_text_drag = true;
+                match hit {
+                    Some(SheetClickAction::EditorFocusField(fi)) => {
+                        if let (SheetKind::Editor(ref mut ed), Some(ref d2d)) = (&mut sheet.kind, &self.d2d) {
+                            ed.focus_field(Some(fi));
+                            focused_editor = true;
+                            if let Some(tb) = ed.active_box_mut() {
+                                let pos = tb.hit_test_x(d2d, pt.0);
+                                tb.caret = pos;
+                                tb.anchor = pos;
+                                tb.blink_epoch = Instant::now();
+                                start_text_drag = true;
+                            }
                         }
                     }
-                } else if let SheetKind::Editor(ref mut ed) = sheet.kind {
-                    ed.focus_field(None);
+                    Some(SheetClickAction::DisplaySlider(mi)) => {
+                        if let SheetKind::Displays(ref disp) = sheet.kind {
+                            if let Some(&r) = disp.slider_rects.get(mi) {
+                                start_sheet_slider = Some(SheetSliderDrag::Display(mi, r));
+                            }
+                        }
+                    }
+                    Some(SheetClickAction::AudioInputGainSlider) => {
+                        if let SheetKind::AudioInput(ref ai) = sheet.kind {
+                            start_sheet_slider = Some(SheetSliderDrag::AudioInputGain(ai.gain_rect));
+                        }
+                    }
+                    _ => {
+                        if let SheetKind::Editor(ref mut ed) = sheet.kind {
+                            ed.focus_field(None);
+                        }
+                    }
                 }
+            }
+            if let Some(drag) = start_sheet_slider {
+                self.drag_sheet_slider = Some(drag);
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+                self.apply_sheet_slider_x(drag, pt.0);
+                return;
             }
             if start_text_drag {
                 self.drag_sheet_text = true;
@@ -4226,6 +5459,18 @@ impl OverlayInner {
             return;
         }
 
+        if self.drag_sheet_slider.take().is_some() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            if let Some(ref mut sheet) = self.sheet {
+                sheet.mouse_down_action = None;
+                sheet.mouse_down_outside = false;
+            }
+            self.mark_dirty();
+            return;
+        }
+
         if let Some(pk) = self.mouse_down_press_key.take() {
             let cur = self.press_anims.get(&pk).map(|a| a.value()).unwrap_or(1.0);
             self.press_anims.insert(pk, ScalarAnim::new(cur, 1.0, 140, 0.4));
@@ -4238,8 +5483,13 @@ impl OverlayInner {
                 let step = ui_const::CELL + ui_const::GAP;
                 let col = (tile.col as f32 + delta.0 / step).round() as i32;
                 let row = (tile.row as f32 + delta.1 / step).round() as i32;
-                if Layout::move_tile(&mut self.config.tiles, idx, col, row, tile.w, tile.h) {
-                    self.config.save();
+                if col != tile.col || row != tile.row {
+                    self.push_undo();
+                    if Layout::move_tile(&mut self.config.tiles, idx, col, row, tile.w, tile.h) {
+                        self.config.save();
+                    } else {
+                        self.edit_undo.pop();
+                    }
                 }
             }
             self.rebuild();
@@ -4299,6 +5549,30 @@ impl OverlayInner {
         }
     }
 
+    fn on_mbutton_up(&mut self, pt: (f32, f32)) {
+        if self.sheet.is_some() || self.editing {
+            return;
+        }
+        let Some(hit) = self.hit_test_board(pt).map(|h| h.action.clone()) else {
+            return;
+        };
+        match hit {
+            HitAction::Slider { is_brightness: false, .. } => {
+                // Middle-click on Volume slider toggles mute/unmute
+                Audio::toggle_mute(0);
+                self.refresh_sync_tiles();
+            }
+            HitAction::Slider { is_brightness: true, .. } => {
+                // Middle-click on Brightness slider opens multi-monitor brightness sheet
+                self.open_displays();
+            }
+            HitAction::MixerSlider { strip_idx, .. } => {
+                self.handle_board_action(HitAction::MixerMute(strip_idx));
+            }
+            _ => {}
+        }
+    }
+
     fn on_rbutton_up(&mut self, pt: (f32, f32)) {
         if self.sheet.is_some() || self.mixer_open {
             return;
@@ -4333,12 +5607,18 @@ impl OverlayInner {
             return;
         };
         match hit {
-            HitAction::Slider { is_brightness, .. } => {
+            HitAction::Slider { tile_idx, is_brightness, .. } => {
                 if is_brightness {
                     if self.brightness_available && (self.brightness_known || self.brightness_touched) {
                         self.brightness_touched = true;
                         self.brightness_level = (self.brightness_level + sign as f64 * 0.04).clamp(0.0, 1.0);
                         Brightness::set(self.monitor_point.0, self.monitor_point.1, self.brightness_level);
+                        self.slider_hud = Some((
+                            Instant::now(),
+                            false,
+                            tile_idx,
+                            (self.brightness_level * 100.0).round() as i32,
+                        ));
                         self.mark_dirty();
                     }
                 } else if let Some(v) = self.vol_level {
@@ -4349,6 +5629,12 @@ impl OverlayInner {
                     if next > 0.0 {
                         self.vol_muted = false;
                     }
+                    self.slider_hud = Some((
+                        Instant::now(),
+                        false,
+                        tile_idx,
+                        (next * 100.0).round() as i32,
+                    ));
                     self.mark_dirty();
                 }
             }
@@ -4367,6 +5653,12 @@ impl OverlayInner {
                             app.set_level(next);
                         }
                     }
+                    self.slider_hud = Some((
+                        Instant::now(),
+                        true,
+                        strip_idx,
+                        (next * 100.0).round() as i32,
+                    ));
                     self.mark_dirty();
                 }
             }
@@ -4391,6 +5683,7 @@ impl OverlayInner {
                     }
                 }
             }
+            self.slider_hud = Some((Instant::now(), true, idx, (level * 100.0).round() as i32));
         } else {
             let is_brightness = self
                 .config
@@ -4405,6 +5698,7 @@ impl OverlayInner {
                 self.brightness_touched = true;
                 self.brightness_level = level;
                 Brightness::set(self.monitor_point.0, self.monitor_point.1, level);
+                self.slider_hud = Some((Instant::now(), false, idx, (level * 100.0).round() as i32));
             } else {
                 if self.vol_level.is_none() {
                     return;
@@ -4414,6 +5708,7 @@ impl OverlayInner {
                 if level > 0.0 {
                     self.vol_muted = false;
                 }
+                self.slider_hud = Some((Instant::now(), false, idx, (level * 100.0).round() as i32));
             }
         }
         self.mark_dirty();
@@ -4439,11 +5734,18 @@ impl OverlayInner {
                         if let Some(ref target) = tile.target {
                             if !target.trim().is_empty() {
                                 self.dismiss();
-                                Shell::open(target, tile.args.as_deref());
+                                Shell::open_custom(
+                                    target,
+                                    tile.args.as_deref(),
+                                    tile.work_dir.as_deref(),
+                                    tile.admin.unwrap_or(false),
+                                    tile.hidden.unwrap_or(false),
+                                );
                             }
                         }
                     }
                     "mixer" => self.open_mixer(),
+                    "mic_input" => self.open_audio_input(),
                     "mute" => {
                         Audio::toggle_mute(0);
                         self.refresh_sync_tiles();
@@ -4565,20 +5867,65 @@ impl OverlayInner {
                     post_bg(hwnd_raw);
                 });
             }
+            HitAction::ConnectivityWifiMore => self.open_network(),
             HitAction::ConnectivityBluetoothMore => self.open_bluetooth(),
-            HitAction::ConnectivityNetwork => {
+            HitAction::ConnectivityNetwork => self.open_network(),
+            HitAction::MediaFocusApp => {
+                let app_id = self.media.source_app_id.clone();
+                if !app_id.is_empty() {
+                    self.dismiss();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(80));
+                        Media::focus_app(&app_id);
+                    });
+                }
+            }
+            HitAction::MediaNextSource => {
+                if self.media.sessions.len() > 1 {
+                    let cur = self
+                        .media
+                        .sessions
+                        .iter()
+                        .position(|(id, _)| id == &self.media.source_app_id)
+                        .unwrap_or(0);
+                    let next = (cur + 1) % self.media.sessions.len();
+                    self.preferred_media_app = Some(self.media.sessions[next].0.clone());
+                    self.media_art_key.clear();
+                    self.media_in_flight = false;
+                    self.poll_async_tiles(false);
+                }
+            }
+            HitAction::VolumeMore => self.open_mixer(),
+            HitAction::BrightnessMore => self.open_displays(),
+            HitAction::MicMore => self.open_audio_input(),
+            HitAction::SystemOpenTaskMgr => {
                 self.dismiss();
-                Shell::open("ms-settings:network-status", None);
+                Shell::open("taskmgr.exe", None);
+            }
+            HitAction::PomodoroToggle => self.pomo_toggle(),
+            HitAction::PomodoroReset => self.pomo_reset(),
+            HitAction::PomodoroPreset(secs) => self.pomo_set_preset(secs),
+            HitAction::ClipboardClear => {
+                if ClipboardTools::clear(self.hwnd) {
+                    self.clipboard_preview = ClipboardPreview::Empty;
+                    self.clipboard_cleared_at = Some(Instant::now());
+                    self.mark_dirty();
+                }
+            }
+            HitAction::ClipboardHistory => {
+                self.dismiss();
+                ClipboardTools::open_history();
             }
             HitAction::MediaKey(vk) => {
                 Media::key(vk);
                 let tx = self.bg_tx.clone();
                 let hwnd_raw = self.hwnd.0 as isize;
                 let key = self.media_art_key.clone();
+                let pref = self.preferred_media_app.clone();
                 let epoch = self.opening_epoch;
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(350));
-                    let snap = Media::snapshot_sync(&key);
+                    let snap = Media::snapshot_sync(&key, pref.as_deref());
                     let _ = tx.send(BgEvent::Media { epoch, snap });
                     post_bg(hwnd_raw);
                 });
@@ -4596,6 +5943,7 @@ impl OverlayInner {
             }
             HitAction::EditRemove(idx) => {
                 if idx < self.config.tiles.len() {
+                    self.push_undo();
                     self.config.tiles.remove(idx);
                     self.config.save();
                     self.rebuild();
@@ -4611,8 +5959,11 @@ impl OverlayInner {
                             .position(|&(w, h)| w == tile.w && h == tile.h)
                             .unwrap_or(0);
                         let next = def.sizes[(cur + 1) % def.sizes.len()];
+                        self.push_undo();
                         if Layout::move_tile(&mut self.config.tiles, idx, tile.col, tile.row, next.0, next.1) {
                             self.config.save();
+                        } else {
+                            self.edit_undo.pop();
                         }
                         self.rebuild();
                     }
@@ -4631,6 +5982,8 @@ impl OverlayInner {
                 self.config.save();
                 self.rebuild();
             }
+            HitAction::ToolbarBlurDown => self.adjust_blur(-0.2),
+            HitAction::ToolbarBlurUp => self.adjust_blur(0.2),
             HitAction::ToolbarImport => self.queue_dialog(PendingDialog::ImportLayout),
             HitAction::ToolbarExport => self.queue_dialog(PendingDialog::ExportLayout),
             HitAction::ToolbarDone => self.set_editing(false),
@@ -4674,6 +6027,7 @@ impl OverlayInner {
                 let apps = Audio::apps_for_outputs(&outputs);
                 self.rebuild_mixer(outputs, apps);
             }
+            HitAction::MixerOpenInputs => self.open_audio_input(),
             HitAction::MixerDone => self.close_mixer(),
             HitAction::Slider { .. } | HitAction::MixerSlider { .. } | HitAction::EditDrag(_) => {}
         }
@@ -4714,6 +6068,7 @@ impl OverlayInner {
                             );
                             return;
                         }
+                        self.push_undo();
                         self.config.tiles = tiles;
                         self.config.save();
                         self.rebuild();
@@ -4735,6 +6090,7 @@ impl OverlayInner {
                     self.mark_dirty();
                     return;
                 }
+                self.push_undo();
                 self.config.tiles.push(tile);
                 let new_idx = self.config.tiles.len() - 1;
                 self.config.save();
@@ -4745,6 +6101,31 @@ impl OverlayInner {
                 }
             }
             SheetClickAction::EditorBrowse => self.queue_dialog(PendingDialog::EditorBrowse),
+            SheetClickAction::EditorBrowseIcon => self.queue_dialog(PendingDialog::EditorBrowseIcon),
+            SheetClickAction::EditorClearIcon => {
+                if let Some(ref mut sheet) = self.sheet {
+                    if let SheetKind::Editor(ref mut ed) = sheet.kind {
+                        ed.icon_path = None;
+                        self.mark_dirty();
+                    }
+                }
+            }
+            SheetClickAction::EditorToggleAdmin => {
+                if let Some(ref mut sheet) = self.sheet {
+                    if let SheetKind::Editor(ref mut ed) = sheet.kind {
+                        ed.admin = !ed.admin;
+                        self.mark_dirty();
+                    }
+                }
+            }
+            SheetClickAction::EditorToggleHidden => {
+                if let Some(ref mut sheet) = self.sheet {
+                    if let SheetKind::Editor(ref mut ed) = sheet.kind {
+                        ed.hidden = !ed.hidden;
+                        self.mark_dirty();
+                    }
+                }
+            }
             SheetClickAction::EditorTogglePages => {
                 if let Some(ref mut sheet) = self.sheet {
                     if let SheetKind::Editor(ref mut ed) = sheet.kind {
@@ -4766,6 +6147,9 @@ impl OverlayInner {
                         ed.args.caret = ed.args.text.len();
                         ed.args.anchor = ed.args.caret;
                         ed.glyph = Some(page.3.to_string());
+                        ed.admin = page.4;
+                        ed.hidden = page.5;
+                        ed.icon_path = None;
                         ed.pages_open = false;
                         self.mark_dirty();
                     }
@@ -4798,15 +6182,22 @@ impl OverlayInner {
             SheetClickAction::EditorSave => {
                 self.sync_caret_timer(false);
                 if let Some(ActiveSheet { kind: SheetKind::Editor(ed), .. }) = self.sheet.take() {
+                    self.push_undo();
                     if let Some(tile) = self.config.tiles.get_mut(ed.tile_index) {
                         tile.color = ed.color;
                         if ed.is_custom {
                             tile.label = Some(ed.label.text.trim().to_string());
                             tile.target = Some(ed.target.text.trim().trim_matches('"').to_string());
                             tile.args = Some(ed.args.text.trim().to_string());
+                            let wd = ed.work_dir.text.trim().trim_matches('"').to_string();
+                            tile.work_dir = if wd.is_empty() { None } else { Some(wd) };
+                            tile.admin = if ed.admin { Some(true) } else { None };
+                            tile.hidden = if ed.hidden { Some(true) } else { None };
+                            tile.icon_path = ed.icon_path;
                             tile.glyph = ed.glyph;
                         }
                     }
+                    self.custom_icon_cache.clear();
                     self.config.save();
                     self.rebuild();
                 }
@@ -4834,6 +6225,191 @@ impl OverlayInner {
                 self.dismiss();
                 Shell::open("ms-settings:bluetooth", None);
             }
+            SheetClickAction::DisplayToggleSync => {
+                if let Some(ref mut sheet) = self.sheet {
+                    if let SheetKind::Displays(ref mut disp) = sheet.kind {
+                        disp.sync_all = !disp.sync_all;
+                        self.mark_dirty();
+                    }
+                }
+            }
+            SheetClickAction::DisplaySlider(_) => {}
+            SheetClickAction::AudioInputSelect(id) => {
+                Audio::set_input(&id);
+                let inputs = Audio::inputs();
+                let gain = Audio::mic_volume().unwrap_or(0.5);
+                let muted = Audio::muted(1).unwrap_or(false);
+                self.mic_muted = muted;
+                if let Some(ref mut sheet) = self.sheet {
+                    if let SheetKind::AudioInput(ref mut ai) = sheet.kind {
+                        ai.inputs = inputs;
+                        ai.gain = gain;
+                        ai.muted = muted;
+                    }
+                }
+                self.mark_dirty();
+            }
+            SheetClickAction::AudioInputMute => {
+                Audio::toggle_mute(1);
+                let muted = Audio::muted(1).unwrap_or(false);
+                self.mic_muted = muted;
+                if let Some(ref mut sheet) = self.sheet {
+                    if let SheetKind::AudioInput(ref mut ai) = sheet.kind {
+                        ai.muted = muted;
+                    }
+                }
+                self.mark_dirty();
+            }
+            SheetClickAction::AudioInputGainSlider => {}
+            SheetClickAction::NetworkToggleReveal => {
+                if let Some(ref mut sheet) = self.sheet {
+                    if let SheetKind::Network(ref mut net) = sheet.kind {
+                        net.reveal_sensitive = !net.reveal_sensitive;
+                        self.mark_dirty();
+                    }
+                }
+            }
+            SheetClickAction::NetworkCopyIp => {
+                let mut ip = String::new();
+                if let Some(ref mut sheet) = self.sheet {
+                    if let SheetKind::Network(ref mut net) = sheet.kind {
+                        ip = net.snap.ipv4.clone();
+                        if !ip.is_empty() {
+                            net.copied_ip_at = Some(Instant::now());
+                        }
+                    }
+                }
+                if !ip.is_empty() {
+                    set_clipboard_text(self.hwnd, &ip);
+                    self.mark_dirty();
+                }
+            }
+            SheetClickAction::NetworkToggleWifi => {
+                let target_on = match self.sheet.as_ref().map(|s| &s.kind) {
+                    Some(SheetKind::Network(net)) => !net.wifi_on,
+                    _ => return,
+                };
+                let tx = self.bg_tx.clone();
+                let hwnd_raw = self.hwnd.0 as isize;
+                let epoch = self.opening_epoch;
+                std::thread::spawn(move || {
+                    Radios::set_kind_sync(Some(RadioKind::WiFi), target_on);
+                    std::thread::sleep(Duration::from_millis(400));
+                    let _ = tx.send(BgEvent::NetworkActionDone { epoch });
+                    post_bg(hwnd_raw);
+                });
+            }
+            SheetClickAction::NetworkConnect(w) => {
+                let iface = match self.sheet.as_mut().map(|s| &mut s.kind) {
+                    Some(SheetKind::Network(net)) => {
+                        net.busy_ssid = Some(w.ssid.clone());
+                        net.snap.wifi_iface_guid
+                    }
+                    _ => None,
+                };
+                let Some(guid) = iface else {
+                    return;
+                };
+                let prof = if !w.profile_name.is_empty() {
+                    w.profile_name
+                } else {
+                    w.ssid
+                };
+                let tx = self.bg_tx.clone();
+                let hwnd_raw = self.hwnd.0 as isize;
+                let epoch = self.opening_epoch;
+                std::thread::spawn(move || {
+                    let _ = NetworkController::connect_profile_sync(guid, &prof);
+                    std::thread::sleep(Duration::from_millis(900));
+                    let _ = tx.send(BgEvent::NetworkActionDone { epoch });
+                    post_bg(hwnd_raw);
+                });
+                self.mark_dirty();
+            }
+            SheetClickAction::NetworkDisconnect => {
+                let iface = match self.sheet.as_mut().map(|s| &mut s.kind) {
+                    Some(SheetKind::Network(net)) => {
+                        net.busy_ssid = Some(net.snap.ssid.clone());
+                        net.snap.wifi_iface_guid
+                    }
+                    _ => None,
+                };
+                let Some(guid) = iface else {
+                    return;
+                };
+                let tx = self.bg_tx.clone();
+                let hwnd_raw = self.hwnd.0 as isize;
+                let epoch = self.opening_epoch;
+                std::thread::spawn(move || {
+                    let _ = NetworkController::disconnect_sync(guid);
+                    std::thread::sleep(Duration::from_millis(500));
+                    let _ = tx.send(BgEvent::NetworkActionDone { epoch });
+                    post_bg(hwnd_raw);
+                });
+                self.mark_dirty();
+            }
+            SheetClickAction::NetworkSettings => {
+                self.dismiss();
+                Shell::open("ms-settings:network-status", None);
+            }
+        }
+    }
+
+    fn move_kbd_focus(&mut self, dx: i32, dy: i32) {
+        if self.config.tiles.is_empty() {
+            return;
+        }
+        let Some(cur_idx) = self.kbd_focus_tile else {
+            self.kbd_focus_tile = Some(0);
+            self.mark_dirty();
+            return;
+        };
+        let Some(cur) = self.config.tiles.get(cur_idx) else {
+            self.kbd_focus_tile = Some(0);
+            self.mark_dirty();
+            return;
+        };
+        let cx = cur.col as f32 + cur.w as f32 * 0.5;
+        let cy = cur.row as f32 + cur.h as f32 * 0.5;
+        let mut best: Option<(usize, f32)> = None;
+        for (i, t) in self.config.tiles.iter().enumerate() {
+            if i == cur_idx {
+                continue;
+            }
+            let tx = t.col as f32 + t.w as f32 * 0.5;
+            let ty = t.row as f32 + t.h as f32 * 0.5;
+            let ddx = tx - cx;
+            let ddy = ty - cy;
+            let primary = ddx * dx as f32 + ddy * dy as f32;
+            if primary <= 0.1 {
+                continue;
+            }
+            let ortho = (ddx * dy as f32 - ddy * dx as f32).abs();
+            let score = primary + ortho * 2.5;
+            if best.map(|(_, s)| score < s).unwrap_or(true) {
+                best = Some((i, score));
+            }
+        }
+        if let Some((ni, _)) = best {
+            self.kbd_focus_tile = Some(ni);
+            self.mark_dirty();
+        }
+    }
+
+    fn activate_focused_tile(&mut self, idx: usize) {
+        let Some(tile) = self.config.tiles.get(idx).cloned() else {
+            return;
+        };
+        match tile.tile_type.as_str() {
+            "connectivity" => self.open_network(),
+            "media" => self.handle_board_action(HitAction::MediaKey(0xB3)),
+            "volume" => self.open_mixer(),
+            "brightness" => self.open_displays(),
+            "system" => self.handle_board_action(HitAction::SystemOpenTaskMgr),
+            "pomodoro" => self.pomo_toggle(),
+            "clipboard" => self.handle_board_action(HitAction::ClipboardClear),
+            "clock" | "calendar" | "battery" => {}
+            _ => self.handle_board_action(HitAction::TileButton(idx)),
         }
     }
 
@@ -4863,7 +6439,7 @@ impl OverlayInner {
                 if ed.is_custom && vk == VK_TAB.0 as u32 {
                     let next = match ed.focused_field {
                         None => Some(0),
-                        Some(f) => Some(if shift { (f + 2) % 3 } else { (f + 1) % 3 }),
+                        Some(f) => Some(if shift { (f + 3) % 4 } else { (f + 1) % 4 }),
                     };
                     ed.focus_field(next);
                     caret_on = Some(next.is_some());
@@ -4874,12 +6450,94 @@ impl OverlayInner {
                     }
                 }
             }
+            if let Some(on) = caret_on {
+                self.sync_caret_timer(on);
+            }
+            if mark {
+                self.mark_dirty();
+            }
+            return;
         }
-        if let Some(on) = caret_on {
-            self.sync_caret_timer(on);
+
+        // Board & Mixer keyboard shortcuts (when no sheet is open)
+        if shortcut_ctrl && vk == b'E' as u32 && !self.mixer_open {
+            self.set_editing(!self.editing);
+            return;
         }
-        if mark {
-            self.mark_dirty();
+        if shortcut_ctrl && vk == b'Z' as u32 && self.editing {
+            self.undo_edit();
+            return;
+        }
+        if self.editing || self.mixer_open {
+            return;
+        }
+        if vk == VK_SPACE.0 as u32 {
+            self.handle_board_action(HitAction::MediaKey(0xB3));
+            return;
+        }
+        if !shortcut_ctrl && !alt && vk == b'M' as u32 {
+            Audio::toggle_mute(0);
+            self.refresh_sync_tiles();
+            return;
+        }
+        // Arrow key navigation + Shift+Up/Down slider adjustment
+        if shift && (vk == VK_UP.0 as u32 || vk == VK_DOWN.0 as u32) {
+            if let Some(fi) = self.kbd_focus_tile {
+                let step = if vk == VK_UP.0 as u32 { 0.05 } else { -0.05 };
+                if let Some(tile) = self.config.tiles.get(fi) {
+                    if tile.tile_type == "volume" {
+                        if let Some(v) = self.vol_level {
+                            let next = (if self.vol_muted { 0.0 } else { v } + step).clamp(0.0, 1.0);
+                            Audio::set_volume(next);
+                            self.vol_level = Some(next);
+                            if next > 0.0 {
+                                self.vol_muted = false;
+                            }
+                            self.slider_hud = Some((Instant::now(), false, fi, (next * 100.0).round() as i32));
+                            self.mark_dirty();
+                            return;
+                        }
+                    } else if tile.tile_type == "brightness" && self.brightness_available {
+                        self.brightness_touched = true;
+                        self.brightness_level = (self.brightness_level + step).clamp(0.0, 1.0);
+                        Brightness::set(self.monitor_point.0, self.monitor_point.1, self.brightness_level);
+                        self.slider_hud = Some((Instant::now(), false, fi, (self.brightness_level * 100.0).round() as i32));
+                        self.mark_dirty();
+                        return;
+                    }
+                }
+            }
+        }
+        match vk {
+            x if x == VK_LEFT.0 as u32 => self.move_kbd_focus(-1, 0),
+            x if x == VK_RIGHT.0 as u32 => self.move_kbd_focus(1, 0),
+            x if x == VK_UP.0 as u32 => self.move_kbd_focus(0, -1),
+            x if x == VK_DOWN.0 as u32 => self.move_kbd_focus(0, 1),
+            x if x == VK_RETURN.0 as u32 => {
+                if let Some(fi) = self.kbd_focus_tile {
+                    self.activate_focused_tile(fi);
+                }
+            }
+            x if (b'1' as u32..=b'9' as u32).contains(&x) && !shortcut_ctrl && !alt => {
+                let n = (x - b'1' as u32) as usize;
+                let buttons: Vec<usize> = self
+                    .config
+                    .tiles
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| {
+                        Catalog::find(&t.tile_type).map(|d| d.is_button()).unwrap_or(false)
+                            || t.tile_type == "pomodoro"
+                            || t.tile_type == "clipboard"
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                if let Some(&idx) = buttons.get(n) {
+                    self.kbd_focus_tile = Some(idx);
+                    self.activate_focused_tile(idx);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -4980,6 +6638,27 @@ impl OverlayInner {
                 "gallery" => self.open_gallery(),
                 "mixer" => self.open_mixer(),
                 "bluetooth" => self.open_bluetooth(),
+                "displays" => self.open_displays(),
+                "audioinput" => self.open_audio_input(),
+                "network" => self.open_network(),
+                "newtiles" => {
+                    self.editing = false;
+                    // Showcase 4x2 system stats, 2x2 pomodoro, 2x2 clipboard
+                    if let Some(st) = self.config.tiles.iter_mut().find(|t| t.tile_type == "system") {
+                        st.w = 4;
+                    }
+                    let mut pomo = TileConfig::new("pomodoro", 0, 5, 2, 2);
+                    let mut clip = TileConfig::new("clipboard", 2, 5, 2, 2);
+                    self.config.tiles.retain(|t| t.row < 5);
+                    if Layout::find_free(&self.config.tiles, &mut pomo) {
+                        self.config.tiles.push(pomo);
+                    }
+                    if Layout::find_free(&self.config.tiles, &mut clip) {
+                        self.config.tiles.push(clip);
+                    }
+                    self.config.sanitise();
+                    self.rebuild();
+                }
                 "editor" => {
                     if let Some(idx) = self.config.tiles.iter().position(|t| t.tile_type == "custom") {
                         self.open_tile_options(idx);
@@ -5093,7 +6772,7 @@ impl OverlayInner {
                 let picked = open_file_dialog(
                     hwnd,
                     &[
-                        ("Apps and shortcuts", "*.exe;*.lnk;*.url;*.bat"),
+                        ("Apps and shortcuts", "*.exe;*.lnk;*.url;*.bat;*.ps1;*.cmd"),
                         ("All files", "*.*"),
                     ],
                     false,
@@ -5114,6 +6793,29 @@ impl OverlayInner {
                                     ed.label.anchor = ed.label.caret;
                                 }
                             }
+                            updated = true;
+                        }
+                    }
+                    if updated {
+                        this.mark_dirty();
+                    }
+                }
+            }
+            PendingDialog::EditorBrowseIcon => {
+                let picked = open_file_dialog(
+                    hwnd,
+                    &[
+                        ("Images & Icons", "*.png;*.ico;*.jpg;*.jpeg;*.bmp;*.webp;*.exe;*.lnk"),
+                        ("All files", "*.*"),
+                    ],
+                    false,
+                );
+                if let Ok(mut this) = cell.try_borrow_mut() {
+                    this.busy = false;
+                    let mut updated = false;
+                    if let (Some(path), Some(ref mut sheet)) = (picked, &mut this.sheet) {
+                        if let SheetKind::Editor(ref mut ed) = sheet.kind {
+                            ed.icon_path = Some(path.to_string_lossy().to_string());
                             updated = true;
                         }
                     }
@@ -5165,6 +6867,8 @@ impl OverlayInner {
                     if !this.visible {
                         trim_process_memory();
                     }
+                } else if wparam.0 == TIMER_POMODORO {
+                    this.tick_pomodoro();
                 }
                 LRESULT(0)
             }
@@ -5201,6 +6905,11 @@ impl OverlayInner {
             WM_RBUTTONUP => {
                 let pt = this.dip_from_lparam(lparam);
                 this.on_rbutton_up(pt);
+                LRESULT(0)
+            }
+            WM_MBUTTONUP => {
+                let pt = this.dip_from_lparam(lparam);
+                this.on_mbutton_up(pt);
                 LRESULT(0)
             }
             WM_CAPTURECHANGED => {

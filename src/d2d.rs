@@ -7,17 +7,18 @@ use std::path::Path;
 use std::rc::Rc;
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
-    D2D_POINT_2F, D2D_RECT_F,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN,
+    D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
     ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush,
-    ID2D1StrokeStyle, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE,
-    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    ID2D1StrokeStyle, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
     D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES1,
+    D2D1_STROKE_STYLE_PROPERTIES1, D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Graphics::DirectWrite::{
@@ -455,6 +456,8 @@ impl D2dRenderer {
                 .map_err(|e| format!("CreateDeviceContext: {e}"))?;
 
             let stroke_props = D2D1_STROKE_STYLE_PROPERTIES1 {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
                 lineJoin: D2D1_LINE_JOIN_ROUND,
                 ..Default::default()
             };
@@ -726,6 +729,185 @@ impl D2dRenderer {
                 windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
             );
         }
+    }
+
+    /// Draws genuinely blurred privacy-masked text (similar to CSS `filter: blur(...)` for sensitive info).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_blurred_text(
+        &self,
+        text: &str,
+        display: bool,
+        size: f32,
+        weight: DWRITE_FONT_WEIGHT,
+        h_align: DWRITE_TEXT_ALIGNMENT,
+        v_align: DWRITE_PARAGRAPH_ALIGNMENT,
+        rect: D2D_RECT_F,
+        color: D2D1_COLOR_F,
+    ) {
+        if text.is_empty() || color.a <= 0.001 {
+            return;
+        }
+        // Subtle frosted capsule behind blurred text so it looks deliberate and sleek.
+        let (tw, th) = self.measure_text(text, display, size, weight, (rect.right - rect.left).max(16.0), false);
+        let pill_w = tw.min(rect.right - rect.left).max(36.0) + 12.0;
+        let pill_h = th.max(size + 4.0) + 4.0;
+        let px = match h_align {
+            x if x == windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_CENTER => {
+                (rect.left + rect.right - pill_w) * 0.5
+            }
+            x if x == windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_TRAILING => {
+                (rect.right - pill_w).max(rect.left)
+            }
+            _ => rect.left - 4.0,
+        };
+        let py = (rect.top + rect.bottom - pill_h) * 0.5;
+        let pill = D2D_RECT_F {
+            left: px.max(rect.left - 6.0),
+            top: py,
+            right: (px + pill_w).min(rect.right + 6.0),
+            bottom: py + pill_h,
+        };
+        self.fill_rounded_rect(
+            pill,
+            pill_h * 0.5,
+            D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.09 * color.a,
+            },
+        );
+
+        // Multi-ring Gaussian-weighted blur offsets over a masked bullet/block pattern
+        // so the real characters cannot be reconstructed while preserving natural text silhouette.
+        let masked: String = text
+            .chars()
+            .map(|c| if c.is_whitespace() { ' ' } else { '\u{25CF}' })
+            .collect();
+        let taps: &[(f32, f32, f32)] = &[
+            (-4.5, -2.5, 0.08),
+            (4.5, -2.5, 0.08),
+            (-4.5, 2.5, 0.08),
+            (4.5, 2.5, 0.08),
+            (-3.0, 0.0, 0.14),
+            (3.0, 0.0, 0.14),
+            (0.0, -3.0, 0.14),
+            (0.0, 3.0, 0.14),
+            (-1.5, -1.5, 0.18),
+            (1.5, -1.5, 0.18),
+            (-1.5, 1.5, 0.18),
+            (1.5, 1.5, 0.18),
+        ];
+        for &(dx, dy, w) in taps {
+            let shifted = D2D_RECT_F {
+                left: rect.left + dx,
+                top: rect.top + dy,
+                right: rect.right + dx,
+                bottom: rect.bottom + dy,
+            };
+            self.draw_text(
+                &masked,
+                display,
+                size,
+                weight,
+                h_align,
+                v_align,
+                false,
+                true,
+                shifted,
+                color_with_alpha(color, w),
+            );
+        }
+    }
+
+    /// Draws a circular progress arc (0.0..=1.0 clockwise starting from 12 o'clock).
+    pub fn draw_progress_ring(
+        &self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        thickness: f32,
+        fraction: f32,
+        track_color: D2D1_COLOR_F,
+        fill_color: D2D1_COLOR_F,
+    ) {
+        let f = fraction.clamp(0.0, 1.0);
+        unsafe {
+            if let Some(tb) = self.solid(track_color) {
+                let ell = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                self.dc.DrawEllipse(&ell, &tb, thickness, None);
+            }
+            if f <= 0.002 {
+                return;
+            }
+            let Some(fb) = self.solid(fill_color) else {
+                return;
+            };
+            if f >= 0.998 {
+                let ell = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                self.dc.DrawEllipse(&ell, &fb, thickness, None);
+                return;
+            }
+            let start_ang = -std::f32::consts::FRAC_PI_2;
+            let end_ang = start_ang + f * std::f32::consts::TAU;
+            let p0 = D2D_POINT_2F {
+                x: cx + radius * start_ang.cos(),
+                y: cy + radius * start_ang.sin(),
+            };
+            let p1 = D2D_POINT_2F {
+                x: cx + radius * end_ang.cos(),
+                y: cy + radius * end_ang.sin(),
+            };
+            if let Ok(path) = self.factory.CreatePathGeometry() {
+                if let Ok(sink) = path.Open() {
+                    sink.BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddArc(&D2D1_ARC_SEGMENT {
+                        point: p1,
+                        size: D2D_SIZE_F {
+                            width: radius,
+                            height: radius,
+                        },
+                        rotationAngle: 0.0,
+                        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                        arcSize: if f > 0.5 {
+                            D2D1_ARC_SIZE_LARGE
+                        } else {
+                            D2D1_ARC_SIZE_SMALL
+                        },
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    if sink.Close().is_ok() {
+                        self.dc.DrawGeometry(&path, &fb, thickness, &self.round_stroke);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn load_image_file(&self, path: &str) -> Option<ID2D1Bitmap> {
+        let lower = path.to_lowercase();
+        if lower.ends_with(".png")
+            || lower.ends_with(".jpg")
+            || lower.ends_with(".jpeg")
+            || lower.ends_with(".bmp")
+            || lower.ends_with(".webp")
+            || lower.ends_with(".ico")
+        {
+            if let Ok(bytes) = std::fs::read(path) {
+                if let Some(bmp) = self.decode_image_bytes(&bytes) {
+                    return Some(bmp);
+                }
+            }
+        }
+        self.extract_app_icon(path)
     }
 
     pub fn measure_text(

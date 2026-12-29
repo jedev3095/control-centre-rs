@@ -1,7 +1,8 @@
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use windows::core::{BSTR, PCWSTR, VARIANT};
+use windows::core::{Interface, BSTR, PCSTR, PCWSTR, VARIANT};
 use windows::Devices::Radios::{Radio, RadioKind, RadioState};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager,
@@ -12,14 +13,28 @@ use windows::Win32::Devices::Display::{
     DestroyPhysicalMonitors, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
     GetPhysicalMonitorsFromHMONITOR, SetMonitorBrightness, PHYSICAL_MONITOR,
 };
-use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Foundation::{BOOL, CloseHandle, FILETIME, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIAdapter3, IDXGIFactory1, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+    DXGI_QUERY_VIDEO_MEMORY_INFO,
+};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, HDC, HMONITOR, MONITORINFOEXW,
+    MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_MULTITHREADED, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
 };
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+};
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Power::{
     SetSuspendState, SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED,
     ES_SYSTEM_REQUIRED,
@@ -33,17 +48,23 @@ use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::SystemInformation::{
     GetSystemDirectoryW, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
-use windows::Win32::System::Threading::GetSystemTimes;
+use windows::Win32::System::Threading::{
+    GetSystemTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
     WBEM_FLAG_RETURN_IMMEDIATELY,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYEVENTF_KEYUP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    keybd_event, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_LWIN,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, SendMessageTimeoutW, HWND_BROADCAST, MB_OK, SMTO_ABORTIFHUNG, SW_SHOWNORMAL,
-    WM_SETTINGCHANGE,
+    EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, MessageBoxW,
+    SendMessageTimeoutW, SetForegroundWindow, ShowWindow, HWND_BROADCAST, MB_OK, SMTO_ABORTIFHUNG,
+    SW_RESTORE, SW_SHOWNORMAL, WM_SETTINGCHANGE,
 };
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -74,31 +95,122 @@ pub struct Shell;
 
 impl Shell {
     pub fn open(target: &str, args: Option<&str>) {
-        let exp_target = expand_env(target);
+        Self::open_custom(target, args, None, false, false);
+    }
+
+    pub fn open_custom(
+        target: &str,
+        args: Option<&str>,
+        work_dir: Option<&str>,
+        admin: bool,
+        hidden: bool,
+    ) {
+        let exp_target = expand_env(target.trim());
+        if exp_target.is_empty() {
+            return;
+        }
         let exp_args = args.map(expand_env).unwrap_or_default();
+        let exp_dir = work_dir
+            .map(|d| expand_env(d.trim()))
+            .filter(|d| !d.is_empty());
+
+        if hidden && !admin {
+            // Run script / command silently with CREATE_NO_WINDOW (0x0800_0000).
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let lower = exp_target.to_lowercase();
+            std::thread::spawn(move || {
+                let mut cmd = if lower.ends_with(".ps1") {
+                    let mut c = std::process::Command::new("powershell.exe");
+                    c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", &exp_target]);
+                    if !exp_args.is_empty() {
+                        c.raw_arg(&exp_args);
+                    }
+                    c
+                } else if lower == "powershell" || lower == "powershell.exe" || lower == "pwsh" || lower == "pwsh.exe" {
+                    let mut c = std::process::Command::new(&exp_target);
+                    if !exp_args.is_empty() {
+                        c.raw_arg(&exp_args);
+                    }
+                    c
+                } else if lower == "cmd" || lower == "cmd.exe" {
+                    let mut c = std::process::Command::new(&exp_target);
+                    if !exp_args.is_empty() {
+                        c.raw_arg(&exp_args);
+                    }
+                    c
+                } else if exp_target.contains(' ') && !std::path::Path::new(&exp_target).exists() {
+                    // Treat inline command snippets as hidden PowerShell one-liners
+                    let mut c = std::process::Command::new("powershell.exe");
+                    c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", &exp_target]);
+                    c
+                } else {
+                    let mut c = std::process::Command::new(&exp_target);
+                    if !exp_args.is_empty() {
+                        c.raw_arg(&exp_args);
+                    }
+                    c
+                };
+                if let Some(ref d) = exp_dir {
+                    cmd.current_dir(d);
+                }
+                cmd.creation_flags(CREATE_NO_WINDOW);
+                let _ = cmd.spawn();
+            });
+            return;
+        }
+
         let target_w = to_wide(&exp_target);
         let args_w = to_wide(&exp_args);
-        let open_w = to_wide("open");
+        let dir_w = exp_dir.as_deref().map(to_wide);
+        let verb_w = to_wide(if admin { "runas" } else { "open" });
+        let show_cmd = if hidden {
+            windows::Win32::UI::WindowsAndMessaging::SW_HIDE
+        } else {
+            SW_SHOWNORMAL
+        };
         unsafe {
             let res = ShellExecuteW(
                 HWND::default(),
-                PCWSTR(open_w.as_ptr()),
+                PCWSTR(verb_w.as_ptr()),
                 PCWSTR(target_w.as_ptr()),
                 if exp_args.is_empty() {
                     PCWSTR::null()
                 } else {
                     PCWSTR(args_w.as_ptr())
                 },
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
+                dir_w
+                    .as_ref()
+                    .map(|w| PCWSTR(w.as_ptr()))
+                    .unwrap_or(PCWSTR::null()),
+                show_cmd,
             );
             if (res.0 as isize) <= 32 {
-                let msg = to_wide(&format!("Couldn't open {target}\n\nWindows couldn't launch it (code {}).", res.0 as isize));
-                let title = to_wide("Control Centre");
-                MessageBoxW(HWND::default(), PCWSTR(msg.as_ptr()), PCWSTR(title.as_ptr()), MB_OK);
+                // Ignore ERROR_CANCELLED (1223) when user cancels UAC prompt.
+                if (res.0 as isize) != 5 {
+                    let msg = to_wide(&format!(
+                        "Couldn't open {target}\n\nWindows couldn't launch it (code {}).",
+                        res.0 as isize
+                    ));
+                    let title = to_wide("Control Centre");
+                    MessageBoxW(
+                        HWND::default(),
+                        PCWSTR(msg.as_ptr()),
+                        PCWSTR(title.as_ptr()),
+                        MB_OK,
+                    );
+                }
             }
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct MonitorDisplayInfo {
+    pub name: String,
+    pub resolution: String,
+    pub midpoint: (i32, i32),
+    pub primary: bool,
+    pub brightness: Option<f64>,
 }
 
 // ---- Brightness: DDC/CI for external monitors, WMI for laptop panels -------
@@ -144,6 +256,68 @@ impl Brightness {
             let _ = DestroyPhysicalMonitors(&monitors);
             Some(result)
         }
+    }
+
+    pub fn enumerate_monitors_sync() -> Vec<MonitorDisplayInfo> {
+        let mut raw: Vec<(RECT, String, bool)> = Vec::new();
+        unsafe extern "system" fn cb(hmon: HMONITOR, _hdc: HDC, _rc: *mut RECT, data: LPARAM) -> BOOL {
+            let list = &mut *(data.0 as *mut Vec<(RECT, String, bool)>);
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut _).as_bool() {
+                let r = info.monitorInfo.rcMonitor;
+                let primary = (info.monitorInfo.dwFlags & 1) != 0;
+                // Try physical monitor description first
+                let mut friendly = String::new();
+                let mut n = 0u32;
+                if GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut n).is_ok() && n > 0 {
+                    let mut pms = vec![PHYSICAL_MONITOR::default(); n as usize];
+                    if GetPhysicalMonitorsFromHMONITOR(hmon, &mut pms).is_ok() {
+                        let desc = pms[0].szPhysicalMonitorDescription;
+                        let end = desc.iter().position(|&c| c == 0).unwrap_or(desc.len());
+                        friendly = String::from_utf16_lossy(&desc[..end]).trim().to_string();
+                        let _ = DestroyPhysicalMonitors(&pms);
+                    }
+                }
+                if friendly.is_empty() || friendly.eq_ignore_ascii_case("Generic PnP Monitor") {
+                    let end = info
+                        .szDevice
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(info.szDevice.len());
+                    let dev = String::from_utf16_lossy(&info.szDevice[..end]);
+                    let num = dev.trim_start_matches(r"\\.\DISPLAY");
+                    friendly = format!("Display {num}");
+                }
+                list.push((r, friendly, primary));
+            }
+            BOOL(1)
+        }
+        unsafe {
+            let _ = EnumDisplayMonitors(
+                HDC::default(),
+                None,
+                Some(cb),
+                LPARAM(&mut raw as *mut _ as isize),
+            );
+        }
+        // Sort primary first, then left-to-right
+        raw.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.left.cmp(&b.0.left)));
+        raw.into_iter()
+            .map(|(r, name, primary)| {
+                let mid = (r.left + (r.right - r.left) / 2, r.top + (r.bottom - r.top) / 2);
+                let w = (r.right - r.left).max(1);
+                let h = (r.bottom - r.top).max(1);
+                let b = Self::get_sync(mid.0, mid.1, !primary);
+                MonitorDisplayInfo {
+                    name,
+                    resolution: format!("{w}×{h}"),
+                    midpoint: mid,
+                    primary,
+                    brightness: b,
+                }
+            })
+            .collect()
     }
 
     pub fn get_sync(x: i32, y: i32, external_only: bool) -> Option<f64> {
@@ -475,6 +649,12 @@ pub struct MediaSnapshot {
     pub title: String,
     pub artist: String,
     pub art_key: String,
+    pub source_app_id: String,
+    pub source_name: String,
+    pub sessions: Vec<(String, String)>, // (source_app_id, friendly_name)
+    pub timeline_pos_ms: u64,
+    pub timeline_end_ms: u64,
+    pub timeline_at: Instant,
     pub thumbnail_bytes: Option<Arc<Vec<u8>>>,
 }
 
@@ -486,31 +666,100 @@ impl Default for MediaSnapshot {
             title: "Not Playing".to_string(),
             artist: String::new(),
             art_key: String::new(),
+            source_app_id: String::new(),
+            source_name: String::new(),
+            sessions: Vec::new(),
+            timeline_pos_ms: 0,
+            timeline_end_ms: 0,
+            timeline_at: Instant::now(),
             thumbnail_bytes: None,
         }
+    }
+}
+
+fn friendly_aumid(aumid: &str) -> String {
+    let s = aumid.trim();
+    if s.is_empty() {
+        return "Media".to_string();
+    }
+    // Strip trailing .exe or UWP package suffix
+    let base = s.split('!').next().unwrap_or(s);
+    let base = base.split('_').next().unwrap_or(base);
+    let base = base.rsplit(['\\', '/', '.']).next().unwrap_or(base);
+    let clean = if base.eq_ignore_ascii_case("exe") {
+        s.rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(s)
+            .strip_suffix(".exe")
+            .or_else(|| s.rsplit(['\\', '/']).next().unwrap_or(s).strip_suffix(".EXE"))
+            .unwrap_or(s)
+    } else if base.eq_ignore_ascii_case("SpotifyMusic") {
+        "Spotify"
+    } else {
+        base
+    };
+    let mut chars = clean.chars();
+    match chars.next() {
+        Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str()),
+        None => "Media".to_string(),
     }
 }
 
 pub struct Media;
 
 impl Media {
-    pub fn snapshot_sync(last_art_key: &str) -> MediaSnapshot {
+    pub fn snapshot_sync(last_art_key: &str, preferred_app_id: Option<&str>) -> MediaSnapshot {
         unsafe {
             let ro_ok = RoInitialize(RO_INIT_MULTITHREADED).is_ok();
             let res = (|| -> windows::core::Result<MediaSnapshot> {
                 let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()?.get()?;
-                let Ok(session) = manager.GetCurrentSession() else {
-                    return Ok(MediaSnapshot::default());
+                let mut sessions_list = Vec::new();
+                let mut chosen = None;
+                if let Ok(all) = manager.GetSessions() {
+                    let count = all.Size().unwrap_or(0);
+                    for i in 0..count {
+                        if let Ok(s) = all.GetAt(i) {
+                            let aid = s
+                                .SourceAppUserModelId()
+                                .map(|h| h.to_string())
+                                .unwrap_or_default();
+                            if !aid.is_empty() && !sessions_list.iter().any(|(id, _)| id == &aid) {
+                                let name = friendly_aumid(&aid);
+                                sessions_list.push((aid.clone(), name));
+                            }
+                            if let Some(pref) = preferred_app_id {
+                                if aid == pref && chosen.is_none() {
+                                    chosen = Some(s);
+                                }
+                            }
+                        }
+                    }
+                }
+                let session = match chosen {
+                    Some(s) => s,
+                    None => match manager.GetCurrentSession() {
+                        Ok(s) => s,
+                        Err(_) => return Ok(MediaSnapshot::default()),
+                    },
                 };
                 let app_id = session
                     .SourceAppUserModelId()
                     .map(|h| h.to_string())
                     .unwrap_or_default();
+                let source_name = friendly_aumid(&app_id);
                 let playing = session
                     .GetPlaybackInfo()
                     .and_then(|i| i.PlaybackStatus())
                     .map(|s| s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
                     .unwrap_or(false);
+                let (timeline_pos_ms, timeline_end_ms) = session
+                    .GetTimelineProperties()
+                    .map(|tl| {
+                        let pos = tl.Position().map(|d| (d.Duration / 10_000).max(0) as u64).unwrap_or(0);
+                        let end = tl.EndTime().map(|d| (d.Duration / 10_000).max(0) as u64).unwrap_or(0);
+                        (pos, end)
+                    })
+                    .unwrap_or((0, 0));
                 let props = session.TryGetMediaPropertiesAsync()?.get()?;
                 let raw_title = props.Title().map(|h| h.to_string()).unwrap_or_default();
                 let artist = props.Artist().map(|h| h.to_string()).unwrap_or_default();
@@ -533,7 +782,6 @@ impl Media {
                                     {
                                         let len = read_buf.Length().unwrap_or(0) as usize;
                                         if len > 0 {
-                                            use windows::core::Interface;
                                             use windows::Win32::System::WinRT::IBufferByteAccess;
                                             if let Ok(access) = read_buf.cast::<IBufferByteAccess>() {
                                                 if let Ok(ptr) = access.Buffer() {
@@ -557,6 +805,12 @@ impl Media {
                     title,
                     artist,
                     art_key,
+                    source_app_id: app_id,
+                    source_name,
+                    sessions: sessions_list,
+                    timeline_pos_ms,
+                    timeline_end_ms,
+                    timeline_at: Instant::now(),
                     thumbnail_bytes,
                 })
             })()
@@ -565,6 +819,79 @@ impl Media {
                 RoUninitialize();
             }
             res
+        }
+    }
+
+    pub fn focus_app(source_app_id: &str) {
+        let needle = friendly_aumid(source_app_id).to_lowercase();
+        if needle.is_empty() || needle == "media" {
+            return;
+        }
+        struct Search {
+            needle: String,
+            found: HWND,
+        }
+        unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let st = &mut *(lparam.0 as *mut Search);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let mut matched = false;
+            if pid != 0 {
+                if let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                    let mut buf = [0u16; 260];
+                    let mut len = buf.len() as u32;
+                    if QueryFullProcessImageNameW(
+                        proc_h,
+                        PROCESS_NAME_WIN32,
+                        windows::core::PWSTR(buf.as_mut_ptr()),
+                        &mut len,
+                    )
+                    .is_ok()
+                    {
+                        let path = String::from_utf16_lossy(&buf[..len as usize]).to_lowercase();
+                        let stem = path
+                            .rsplit(['\\', '/'])
+                            .next()
+                            .unwrap_or("")
+                            .trim_end_matches(".exe");
+                        if stem == st.needle || stem.contains(&st.needle) {
+                            matched = true;
+                        }
+                    }
+                    let _ = CloseHandle(proc_h);
+                }
+            }
+            if !matched {
+                let mut tbuf = [0u16; 128];
+                let tlen = GetWindowTextW(hwnd, &mut tbuf);
+                if tlen > 0 {
+                    let title = String::from_utf16_lossy(&tbuf[..tlen as usize]).to_lowercase();
+                    if title.contains(&st.needle) {
+                        matched = true;
+                    }
+                }
+            }
+            if matched {
+                st.found = hwnd;
+                return BOOL(0);
+            }
+            BOOL(1)
+        }
+        let mut search = Search {
+            needle,
+            found: HWND::default(),
+        };
+        unsafe {
+            let _ = EnumWindows(Some(cb), LPARAM(&mut search as *mut _ as isize));
+            if !search.found.is_invalid() && !search.found.0.is_null() {
+                if IsIconic(search.found).as_bool() {
+                    let _ = ShowWindow(search.found, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(search.found);
+            }
         }
     }
 
@@ -811,4 +1138,261 @@ impl Stats {
             }
         }
     }
+
+    pub fn gpu() -> GpuSnapshot {
+        if let Some(s) = nvml_gpu_sample() {
+            return s;
+        }
+        // Fallback: query local VRAM via DXGI IDXGIAdapter3
+        unsafe {
+            if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+                if let Ok(adapter) = factory.EnumAdapters1(0) {
+                    if let Ok(a3) = adapter.cast::<IDXGIAdapter3>() {
+                        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                        if a3
+                            .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
+                            .is_ok()
+                            && info.Budget > 0
+                        {
+                            return GpuSnapshot {
+                                available: true,
+                                util_pct: None,
+                                temp_c: None,
+                                vram_used_mb: info.CurrentUsage / (1024 * 1024),
+                                vram_total_mb: info.Budget / (1024 * 1024),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        GpuSnapshot::default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GpuSnapshot {
+    pub available: bool,
+    pub util_pct: Option<u32>,
+    pub temp_c: Option<u32>,
+    pub vram_used_mb: u64,
+    pub vram_total_mb: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct NvmlUtilization {
+    gpu: u32,
+    memory: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct NvmlMemory {
+    total: u64,
+    free: u64,
+    used: u64,
+}
+
+type FnNvmlInit = unsafe extern "C" fn() -> i32;
+type FnNvmlGetHandle = unsafe extern "C" fn(u32, *mut *mut std::ffi::c_void) -> i32;
+type FnNvmlGetUtil = unsafe extern "C" fn(*mut std::ffi::c_void, *mut NvmlUtilization) -> i32;
+type FnNvmlGetTemp = unsafe extern "C" fn(*mut std::ffi::c_void, u32, *mut u32) -> i32;
+type FnNvmlGetMem = unsafe extern "C" fn(*mut std::ffi::c_void, *mut NvmlMemory) -> i32;
+
+struct NvmlApi {
+    device: usize, // *mut c_void as usize so Sync
+    get_util: FnNvmlGetUtil,
+    get_temp: FnNvmlGetTemp,
+    get_mem: FnNvmlGetMem,
+}
+
+static NVML: OnceLock<Option<NvmlApi>> = OnceLock::new();
+
+fn nvml_gpu_sample() -> Option<GpuSnapshot> {
+    let api = NVML
+        .get_or_init(|| unsafe {
+            let name = to_wide("nvml.dll");
+            let lib =
+                LoadLibraryExW(PCWSTR(name.as_ptr()), HANDLE::default(), LOAD_LIBRARY_SEARCH_SYSTEM32)
+                    .ok()?;
+            let init: FnNvmlInit =
+                std::mem::transmute(GetProcAddress(lib, PCSTR(b"nvmlInit_v2\0".as_ptr()))?);
+            let get_handle: FnNvmlGetHandle = std::mem::transmute(GetProcAddress(
+                lib,
+                PCSTR(b"nvmlDeviceGetHandleByIndex_v2\0".as_ptr()),
+            )?);
+            let get_util: FnNvmlGetUtil = std::mem::transmute(GetProcAddress(
+                lib,
+                PCSTR(b"nvmlDeviceGetUtilizationRates\0".as_ptr()),
+            )?);
+            let get_temp: FnNvmlGetTemp = std::mem::transmute(GetProcAddress(
+                lib,
+                PCSTR(b"nvmlDeviceGetTemperature\0".as_ptr()),
+            )?);
+            let get_mem: FnNvmlGetMem = std::mem::transmute(GetProcAddress(
+                lib,
+                PCSTR(b"nvmlDeviceGetMemoryInfo\0".as_ptr()),
+            )?);
+            if init() != 0 {
+                return None;
+            }
+            let mut dev: *mut std::ffi::c_void = std::ptr::null_mut();
+            if get_handle(0, &mut dev) != 0 || dev.is_null() {
+                return None;
+            }
+            Some(NvmlApi {
+                device: dev as usize,
+                get_util,
+                get_temp,
+                get_mem,
+            })
+        })
+        .as_ref()?;
+
+    unsafe {
+        let dev = api.device as *mut std::ffi::c_void;
+        let mut util = NvmlUtilization::default();
+        let u_ok = (api.get_util)(dev, &mut util) == 0;
+        let mut temp = 0u32;
+        let t_ok = (api.get_temp)(dev, 0, &mut temp) == 0;
+        let mut mem = NvmlMemory::default();
+        let m_ok = (api.get_mem)(dev, &mut mem) == 0;
+        Some(GpuSnapshot {
+            available: u_ok || t_ok || m_ok,
+            util_pct: if u_ok { Some(util.gpu.min(100)) } else { None },
+            temp_c: if t_ok { Some(temp) } else { None },
+            vram_used_mb: if m_ok { mem.used / (1024 * 1024) } else { 0 },
+            vram_total_mb: if m_ok { mem.total / (1024 * 1024) } else { 0 },
+        })
+    }
+}
+
+// ---- Clipboard Tools & Timer Chime -----------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardPreview {
+    Empty,
+    Text(String),
+    Image,
+    Files,
+}
+
+impl Default for ClipboardPreview {
+    fn default() -> Self {
+        Self::Empty
+    }
+}
+
+pub struct ClipboardTools;
+
+impl ClipboardTools {
+    const CF_UNICODETEXT: u32 = 13;
+    const CF_DIB: u32 = 8;
+    const CF_HDROP: u32 = 15;
+
+    pub fn peek(owner: HWND) -> ClipboardPreview {
+        unsafe {
+            if OpenClipboard(owner).is_err() {
+                return ClipboardPreview::Empty;
+            }
+            let res = if IsClipboardFormatAvailable(Self::CF_UNICODETEXT).is_ok() {
+                let mut out = ClipboardPreview::Empty;
+                if let Ok(hmem) = GetClipboardData(Self::CF_UNICODETEXT) {
+                    let hglobal = windows::Win32::Foundation::HGLOBAL(hmem.0);
+                    let max_u16 = GlobalSize(hglobal) / 2;
+                    let ptr = GlobalLock(hglobal) as *const u16;
+                    if !ptr.is_null() && max_u16 > 0 {
+                        let slice = std::slice::from_raw_parts(ptr, max_u16.min(256));
+                        let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                        let s = String::from_utf16_lossy(&slice[..end])
+                            .replace(['\r', '\n', '\t'], " ");
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            out = ClipboardPreview::Text(trimmed.chars().take(80).collect());
+                        }
+                        let _ = GlobalUnlock(hglobal);
+                    }
+                }
+                out
+            } else if IsClipboardFormatAvailable(Self::CF_DIB).is_ok() {
+                ClipboardPreview::Image
+            } else if IsClipboardFormatAvailable(Self::CF_HDROP).is_ok() {
+                ClipboardPreview::Files
+            } else {
+                ClipboardPreview::Empty
+            };
+            let _ = CloseClipboard();
+            res
+        }
+    }
+
+    pub fn clear(owner: HWND) -> bool {
+        unsafe {
+            if OpenClipboard(owner).is_err() {
+                return false;
+            }
+            let ok = EmptyClipboard().is_ok();
+            let _ = CloseClipboard();
+            ok
+        }
+    }
+
+    pub fn open_history() {
+        // Send Win+V after a short delay so overlay focus has dismissed cleanly.
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(160));
+            let inputs = [
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VK_LWIN,
+                            ..Default::default()
+                        },
+                    },
+                },
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(b'V' as u16),
+                            ..Default::default()
+                        },
+                    },
+                },
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(b'V' as u16),
+                            dwFlags: KEYEVENTF_KEYUP,
+                            ..Default::default()
+                        },
+                    },
+                },
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VK_LWIN,
+                            dwFlags: KEYEVENTF_KEYUP,
+                            ..Default::default()
+                        },
+                    },
+                },
+            ];
+            unsafe {
+                SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+            }
+        });
+    }
+}
+
+pub fn play_timer_chime() {
+    std::thread::spawn(|| unsafe {
+        let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(
+            windows::Win32::UI::WindowsAndMessaging::MB_ICONASTERISK,
+        );
+    });
 }

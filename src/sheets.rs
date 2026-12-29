@@ -1,8 +1,11 @@
+use crate::audio::AudioOutput;
 use crate::bluetooth::{BluetoothDevices, BluetoothItem};
 use crate::config::{Catalog, Config, LayoutFile, TileConfig};
 use crate::d2d::{
     color_with_alpha, parse_color, shared_icons, D2dRenderer, W_NORMAL, W_SEMIBOLD,
 };
+use crate::network::{NetworkSnapshot, WifiNetwork};
+use crate::system_controls::MonitorDisplayInfo;
 use crate::ui_widgets::{draw_slim_scrollbar, TextBoxState};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -39,28 +42,38 @@ pub const GLYPHS: &[&str] = &[
     "\u{E890}", "\u{E8C6}", "\u{E77F}", "\u{E749}", "\u{E74E}", "\u{E8F4}", "\u{E8FD}", "\u{E71D}", "\u{E7C5}", "\u{E762}",
 ];
 
-pub const PAGES: &[(&str, &str, &str, &str)] = &[
-    ("Mouse", "ms-settings:mousetouchpad", "", "\u{E962}"),
-    ("Pointer options", "control.exe", "main.cpl,,2", "\u{E962}"),
-    ("Sound", "ms-settings:sound", "", "\u{E767}"),
-    ("Display", "ms-settings:display", "", "\u{E7F4}"),
-    ("Bluetooth", "ms-settings:bluetooth", "", "\u{E702}"),
-    ("Wi-Fi", "ms-settings:network-wifi", "", "\u{E701}"),
-    ("Network", "ms-settings:network", "", "\u{E774}"),
-    ("Keyboard", "ms-settings:typing", "", "\u{E765}"),
-    ("Installed apps", "ms-settings:appsfeatures", "", "\u{E71D}"),
-    ("Default apps", "ms-settings:defaultapps", "", "\u{E71D}"),
-    ("Startup apps", "ms-settings:startupapps", "", "\u{E7E8}"),
-    ("Storage", "ms-settings:storagesense", "", "\u{EDA2}"),
-    ("Power", "ms-settings:powersleep", "", "\u{E945}"),
-    ("Personalise", "ms-settings:personalization", "", "\u{E771}"),
-    ("Windows Update", "ms-settings:windowsupdate", "", "\u{E777}"),
-    ("Notifications", "ms-settings:notifications", "", "\u{EA8F}"),
-    ("Game Mode", "ms-settings:gaming-gamemode", "", "\u{E7FC}"),
-    ("About this PC", "ms-settings:about", "", "\u{E946}"),
-    ("Device Manager", "devmgmt.msc", "", "\u{E772}"),
-    ("Downloads", "shell:Downloads", "", "\u{E896}"),
-    ("Steam library", "steam://open/games", "", "\u{E8F1}"),
+/// `(label, target, args, glyph, admin, hidden)`
+pub const PAGES: &[(&str, &str, &str, &str, bool, bool)] = &[
+    ("Mouse", "ms-settings:mousetouchpad", "", "\u{E962}", false, false),
+    ("Pointer options", "control.exe", "main.cpl,,2", "\u{E962}", false, false),
+    ("Sound", "ms-settings:sound", "", "\u{E767}", false, false),
+    ("Display", "ms-settings:display", "", "\u{E7F4}", false, false),
+    ("Bluetooth", "ms-settings:bluetooth", "", "\u{E702}", false, false),
+    ("Wi-Fi", "ms-settings:network-wifi", "", "\u{E701}", false, false),
+    ("Network", "ms-settings:network", "", "\u{E774}", false, false),
+    ("Keyboard", "ms-settings:typing", "", "\u{E765}", false, false),
+    ("Installed apps", "ms-settings:appsfeatures", "", "\u{E71D}", false, false),
+    ("Default apps", "ms-settings:defaultapps", "", "\u{E71D}", false, false),
+    ("Startup apps", "ms-settings:startupapps", "", "\u{E7E8}", false, false),
+    ("Storage", "ms-settings:storagesense", "", "\u{EDA2}", false, false),
+    ("Power", "ms-settings:powersleep", "", "\u{E945}", false, false),
+    ("Personalise", "ms-settings:personalization", "", "\u{E771}", false, false),
+    ("Windows Update", "ms-settings:windowsupdate", "", "\u{E777}", false, false),
+    ("Notifications", "ms-settings:notifications", "", "\u{EA8F}", false, false),
+    ("Game Mode", "ms-settings:gaming-gamemode", "", "\u{E7FC}", false, false),
+    ("About this PC", "ms-settings:about", "", "\u{E946}", false, false),
+    ("Device Manager", "devmgmt.msc", "", "\u{E772}", false, false),
+    ("Downloads", "shell:Downloads", "", "\u{E896}", false, false),
+    ("Recycle Bin", "shell:RecycleBinFolder", "", "\u{E74D}", false, false),
+    ("Terminal", "wt.exe", "", "\u{E756}", false, false),
+    ("PowerShell", "powershell.exe", "", "\u{E756}", false, false),
+    ("Admin Terminal", "wt.exe", "", "\u{E756}", true, false),
+    ("Notepad", "notepad.exe", "", "\u{E70F}", false, false),
+    ("Paint", "mspaint.exe", "", "\u{E790}", false, false),
+    ("Resource Monitor", "resmon.exe", "", "\u{E9D9}", false, false),
+    ("Flush DNS", "ipconfig.exe", "/flushdns", "\u{E774}", false, true),
+    ("Restart Explorer", "cmd.exe", "/c taskkill /f /im explorer.exe && start explorer.exe", "\u{E72C}", false, true),
+    ("Steam library", "steam://open/games", "", "\u{E8F1}", false, false),
 ];
 
 #[derive(Clone)]
@@ -78,7 +91,11 @@ pub struct TileEditorState {
     pub label: TextBoxState,
     pub target: TextBoxState,
     pub args: TextBoxState,
-    pub focused_field: Option<usize>, // 0=label, 1=target, 2=args
+    pub work_dir: TextBoxState,
+    pub admin: bool,
+    pub hidden: bool,
+    pub icon_path: Option<String>,
+    pub focused_field: Option<usize>, // 0=label, 1=target, 2=args, 3=work_dir
     pub color: Option<String>,
     pub glyph: Option<String>,
     pub pages_open: bool,
@@ -125,6 +142,10 @@ impl TileEditorState {
             label: TextBoxState::new(tile.label.as_deref().unwrap_or("")),
             target: TextBoxState::new(tile.target.as_deref().unwrap_or("")),
             args: TextBoxState::new(tile.args.as_deref().unwrap_or("")),
+            work_dir: TextBoxState::new(tile.work_dir.as_deref().unwrap_or("")),
+            admin: tile.admin.unwrap_or(false),
+            hidden: tile.hidden.unwrap_or(false),
+            icon_path: tile.icon_path.clone(),
             focused_field: None,
             color: tile.color.clone(),
             glyph: tile.glyph.clone(),
@@ -142,6 +163,7 @@ impl TileEditorState {
         self.label.focused = field == Some(0);
         self.target.focused = field == Some(1);
         self.args.focused = field == Some(2);
+        self.work_dir.focused = field == Some(3);
     }
 
     pub fn active_box_mut(&mut self) -> Option<&mut TextBoxState> {
@@ -149,6 +171,7 @@ impl TileEditorState {
             Some(0) => Some(&mut self.label),
             Some(1) => Some(&mut self.target),
             Some(2) => Some(&mut self.args),
+            Some(3) => Some(&mut self.work_dir),
             _ => None,
         }
     }
@@ -193,6 +216,51 @@ impl Default for BluetoothSheetState {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct DisplaysSheetState {
+    pub loaded: bool,
+    pub monitors: Vec<MonitorDisplayInfo>,
+    pub sync_all: bool,
+    pub slider_rects: Vec<D2D_RECT_F>,
+}
+
+#[derive(Clone, Default)]
+pub struct AudioInputSheetState {
+    pub inputs: Vec<AudioOutput>,
+    pub gain: f64,
+    pub muted: bool,
+    pub gain_rect: D2D_RECT_F,
+}
+
+#[derive(Clone)]
+pub struct NetworkSheetState {
+    pub loaded: bool,
+    pub polling: bool,
+    pub last_poll: Instant,
+    pub has_wifi_radio: bool,
+    pub wifi_on: bool,
+    pub snap: NetworkSnapshot,
+    pub reveal_sensitive: bool,
+    pub copied_ip_at: Option<Instant>,
+    pub busy_ssid: Option<String>,
+}
+
+impl Default for NetworkSheetState {
+    fn default() -> Self {
+        Self {
+            loaded: false,
+            polling: false,
+            last_poll: Instant::now() - Duration::from_secs(10),
+            has_wifi_radio: false,
+            wifi_on: false,
+            snap: NetworkSnapshot::default(),
+            reveal_sensitive: false,
+            copied_ip_at: None,
+            busy_ssid: None,
+        }
+    }
+}
+
 pub enum SheetKind {
     Gallery,
     Editor(TileEditorState),
@@ -210,6 +278,9 @@ pub enum SheetKind {
     },
     NoRoom,
     Bluetooth(BluetoothSheetState),
+    Displays(DisplaysSheetState),
+    AudioInput(AudioInputSheetState),
+    Network(NetworkSheetState),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -218,6 +289,10 @@ pub enum SheetClickAction {
     ConfirmYes,
     GalleryAdd(&'static str),
     EditorBrowse,
+    EditorBrowseIcon,
+    EditorClearIcon,
+    EditorToggleAdmin,
+    EditorToggleHidden,
     EditorTogglePages,
     EditorPickPage(usize),
     EditorPickIcon(String),
@@ -227,6 +302,17 @@ pub enum SheetClickAction {
     EditorFocusField(usize),
     BluetoothToggle(BluetoothItem),
     BluetoothSettings,
+    DisplayToggleSync,
+    DisplaySlider(usize),
+    AudioInputSelect(String),
+    AudioInputMute,
+    AudioInputGainSlider,
+    NetworkToggleReveal,
+    NetworkToggleWifi,
+    NetworkCopyIp,
+    NetworkConnect(WifiNetwork),
+    NetworkDisconnect,
+    NetworkSettings,
 }
 
 pub struct SheetHit {
@@ -273,11 +359,14 @@ impl ActiveSheet {
     pub fn width(&self) -> f32 {
         match &self.kind {
             SheetKind::Gallery => 600.0,
-            SheetKind::Editor(_) => 460.0,
+            SheetKind::Editor(_) => 480.0,
             SheetKind::Confirm { width, .. } => *width,
             SheetKind::Message { .. } => 420.0,
             SheetKind::NoRoom => 380.0,
             SheetKind::Bluetooth(_) => 440.0,
+            SheetKind::Displays(_) => 460.0,
+            SheetKind::AudioInput(_) => 460.0,
+            SheetKind::Network(_) => 480.0,
         }
     }
 
@@ -289,6 +378,9 @@ impl ActiveSheet {
             SheetKind::Message { title, .. } => title,
             SheetKind::NoRoom => "No room left",
             SheetKind::Bluetooth(_) => "Bluetooth",
+            SheetKind::Displays(_) => "Display brightness",
+            SheetKind::AudioInput(_) => "Microphone input",
+            SheetKind::Network(_) => "Network & Wi-Fi",
         }
     }
 
@@ -737,6 +829,613 @@ impl ActiveSheet {
                     tooltip: None,
                 });
             }
+            SheetKind::Displays(disp) => {
+                disp.slider_rects.clear();
+                if !disp.loaded {
+                    d2d.draw_text(
+                        "Reading display brightness\u{2026}",
+                        false,
+                        14.0,
+                        W_NORMAL,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                        true,
+                        false,
+                        D2D_RECT_F { left: x0, top: y, right: x0 + inner_w, bottom: y + 28.0 },
+                        dim,
+                    );
+                } else if disp.monitors.is_empty() {
+                    d2d.draw_text(
+                        "No controllable displays found.",
+                        false,
+                        14.0,
+                        W_NORMAL,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                        true,
+                        false,
+                        D2D_RECT_F { left: x0, top: y, right: x0 + inner_w, bottom: y + 28.0 },
+                        dim,
+                    );
+                } else {
+                    // Sync all toggle pill if > 1 monitor
+                    if disp.monitors.len() > 1 {
+                        let sync_r = D2D_RECT_F { left: x0, top: y, right: x0 + 180.0, bottom: y + 34.0 };
+                        let bg = if disp.sync_all {
+                            color_with_alpha(parse_color(Some("#0A84FF"), "#0A84FF"), alpha)
+                        } else if hovered(sync_r) {
+                            glass_hover
+                        } else {
+                            glass
+                        };
+                        draw_pill_sized(
+                            d2d,
+                            sync_r,
+                            if disp.sync_all { "Sync all: On" } else { "Sync all: Off" },
+                            13.0,
+                            bg,
+                            white,
+                            alpha,
+                        );
+                        new_hits.push(SheetHit {
+                            rect: sync_r,
+                            action: SheetClickAction::DisplayToggleSync,
+                            tooltip: Some("Adjust all displays together".to_string()),
+                        });
+                        y += 46.0;
+                    }
+
+                    for (mi, mon) in disp.monitors.iter().enumerate() {
+                        let title = if mon.primary {
+                            format!("{} (Primary) \u{2022} {}", mon.name, mon.resolution)
+                        } else {
+                            format!("{} \u{2022} {}", mon.name, mon.resolution)
+                        };
+                        d2d.draw_text(
+                            &title,
+                            false,
+                            13.0,
+                            W_SEMIBOLD,
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                            DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                            false,
+                            true,
+                            D2D_RECT_F { left: x0, top: y, right: x0 + inner_w - 50.0, bottom: y + 20.0 },
+                            white,
+                        );
+                        let pct_str = match mon.brightness {
+                            Some(v) => format!("{}%", (v * 100.0).round() as i32),
+                            None => "N/A".to_string(),
+                        };
+                        d2d.draw_text(
+                            &pct_str,
+                            false,
+                            13.0,
+                            W_SEMIBOLD,
+                            windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_TRAILING,
+                            DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                            false,
+                            false,
+                            D2D_RECT_F { left: x0 + inner_w - 50.0, top: y, right: x0 + inner_w, bottom: y + 20.0 },
+                            dim,
+                        );
+                        y += 24.0;
+                        let track = D2D_RECT_F { left: x0, top: y, right: x0 + inner_w, bottom: y + 28.0 };
+                        disp.slider_rects.push(track);
+                        let avail = mon.brightness.is_some();
+                        let lvl = mon.brightness.unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+                        d2d.fill_rounded_rect(track, 14.0, color_with_alpha(glass, if avail { 1.0 } else { 0.4 }));
+                        d2d.draw_rounded_border(track, 14.0, 1.0, None, if avail { alpha } else { alpha * 0.4 });
+                        if avail && lvl > 0.01 {
+                            let fw = (lvl * inner_w).max(28.0);
+                            let fill = D2D_RECT_F { left: x0, top: y, right: x0 + fw, bottom: y + 28.0 };
+                            d2d.fill_rounded_rect(fill, 14.0, color_with_alpha(parse_color(Some("#FFFFFF"), "#FFFFFF"), alpha));
+                            d2d.draw_icon(
+                                "\u{E706}",
+                                14.0,
+                                D2D_RECT_F { left: x0 + 6.0, top: y, right: x0 + 26.0, bottom: y + 28.0 },
+                                color_with_alpha(parse_color(Some("#FF9F0A"), "#FF9F0A"), alpha),
+                            );
+                        } else {
+                            d2d.draw_icon(
+                                "\u{E706}",
+                                14.0,
+                                D2D_RECT_F { left: x0 + 6.0, top: y, right: x0 + 26.0, bottom: y + 28.0 },
+                                dim,
+                            );
+                        }
+                        if avail {
+                            new_hits.push(SheetHit {
+                                rect: track,
+                                action: SheetClickAction::DisplaySlider(mi),
+                                tooltip: None,
+                            });
+                        }
+                        y += 42.0;
+                    }
+                }
+            }
+            SheetKind::AudioInput(ai) => {
+                // Mic gain slider + mute button
+                let pct = if ai.muted { 0 } else { (ai.gain * 100.0).round() as i32 };
+                d2d.draw_text(
+                    "Input volume",
+                    false,
+                    13.0,
+                    W_SEMIBOLD,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                    false,
+                    false,
+                    D2D_RECT_F { left: x0, top: y, right: x0 + inner_w - 60.0, bottom: y + 20.0 },
+                    dim,
+                );
+                d2d.draw_text(
+                    &format!("{pct}%"),
+                    false,
+                    13.0,
+                    W_SEMIBOLD,
+                    windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                    false,
+                    false,
+                    D2D_RECT_F { left: x0 + inner_w - 60.0, top: y, right: x0 + inner_w, bottom: y + 20.0 },
+                    white,
+                );
+                y += 24.0;
+                let mute_r = D2D_RECT_F { left: x0, top: y, right: x0 + 36.0, bottom: y + 32.0 };
+                let mute_bg = if ai.muted {
+                    color_with_alpha(parse_color(Some("#FFFFFF"), "#FFFFFF"), alpha)
+                } else if hovered(mute_r) {
+                    glass_hover
+                } else {
+                    glass
+                };
+                d2d.fill_rounded_rect(mute_r, 16.0, mute_bg);
+                d2d.draw_rounded_border(mute_r, 16.0, 1.0, None, alpha);
+                d2d.draw_icon(
+                    if ai.muted { "\u{F781}" } else { "\u{E720}" },
+                    15.0,
+                    mute_r,
+                    if ai.muted {
+                        color_with_alpha(parse_color(Some("#FF453A"), "#FF453A"), alpha)
+                    } else {
+                        white
+                    },
+                );
+                new_hits.push(SheetHit {
+                    rect: mute_r,
+                    action: SheetClickAction::AudioInputMute,
+                    tooltip: Some(if ai.muted { "Unmute mic" } else { "Mute mic" }.to_string()),
+                });
+
+                let track = D2D_RECT_F { left: x0 + 46.0, top: y + 2.0, right: x0 + inner_w, bottom: y + 30.0 };
+                ai.gain_rect = track;
+                let tw = (track.right - track.left).max(1.0);
+                let eff = if ai.muted { 0.0 } else { ai.gain.clamp(0.0, 1.0) as f32 };
+                d2d.fill_rounded_rect(track, 14.0, glass);
+                d2d.draw_rounded_border(track, 14.0, 1.0, None, alpha);
+                if eff > 0.01 {
+                    let fw = (eff * tw).max(24.0);
+                    d2d.fill_rounded_rect(
+                        D2D_RECT_F { left: track.left, top: track.top, right: track.left + fw, bottom: track.bottom },
+                        14.0,
+                        color_with_alpha(parse_color(Some("#FF9F0A"), "#FF9F0A"), alpha),
+                    );
+                }
+                new_hits.push(SheetHit {
+                    rect: track,
+                    action: SheetClickAction::AudioInputGainSlider,
+                    tooltip: None,
+                });
+                y += 48.0;
+
+                draw_field_label(d2d, "Input devices", x0, y, inner_w, dim);
+                y += 24.0;
+                if ai.inputs.is_empty() {
+                    d2d.draw_text(
+                        "No active microphones found.",
+                        false,
+                        14.0,
+                        W_NORMAL,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                        true,
+                        false,
+                        D2D_RECT_F { left: x0, top: y, right: x0 + inner_w, bottom: y + 28.0 },
+                        dim,
+                    );
+                } else {
+                    let black = color_with_alpha(parse_color(Some("#1C1C1E"), "#1C1C1E"), alpha);
+                    for dev in &ai.inputs {
+                        let r = D2D_RECT_F { left: x0, top: y, right: x0 + inner_w, bottom: y + 40.0 };
+                        let bg = if dev.is_default {
+                            white
+                        } else if hovered(r) {
+                            glass_hover
+                        } else {
+                            glass
+                        };
+                        d2d.fill_rounded_rect(r, 20.0, bg);
+                        d2d.draw_rounded_border(r, 20.0, 1.0, None, alpha);
+                        d2d.draw_text(
+                            &dev.name,
+                            false,
+                            13.0,
+                            W_SEMIBOLD,
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                            false,
+                            true,
+                            D2D_RECT_F { left: r.left + 16.0, top: r.top, right: r.right - 16.0, bottom: r.bottom },
+                            if dev.is_default { black } else { white },
+                        );
+                        new_hits.push(SheetHit {
+                            rect: r,
+                            action: SheetClickAction::AudioInputSelect(dev.id.clone()),
+                            tooltip: Some(dev.name.clone()),
+                        });
+                        y += 48.0;
+                    }
+                }
+            }
+            SheetKind::Network(net) => {
+                // Header action bar: Show/Hide (privacy blur), Copy IP, Wi-Fi toggle
+                let eye_r = D2D_RECT_F { left: x0, top: y, right: x0 + 128.0, bottom: y + 34.0 };
+                let eye_bg = if net.reveal_sensitive {
+                    color_with_alpha(parse_color(Some("#0A84FF"), "#0A84FF"), alpha)
+                } else if hovered(eye_r) {
+                    glass_hover
+                } else {
+                    glass
+                };
+                draw_pill_sized(
+                    d2d,
+                    eye_r,
+                    if net.reveal_sensitive { "Hide details" } else { "Show details" },
+                    12.0,
+                    eye_bg,
+                    white,
+                    alpha,
+                );
+                new_hits.push(SheetHit {
+                    rect: eye_r,
+                    action: SheetClickAction::NetworkToggleReveal,
+                    tooltip: Some("Toggle privacy blur for SSID & IP".to_string()),
+                });
+
+                let mut bx = eye_r.right + 8.0;
+                if !net.snap.ipv4.is_empty() {
+                    let copied = net
+                        .copied_ip_at
+                        .map(|t| t.elapsed() < Duration::from_secs(2))
+                        .unwrap_or(false);
+                    let copy_r = D2D_RECT_F { left: bx, top: y, right: bx + 98.0, bottom: y + 34.0 };
+                    draw_pill_sized(
+                        d2d,
+                        copy_r,
+                        if copied { "Copied!" } else { "Copy IP" },
+                        12.0,
+                        if copied {
+                            color_with_alpha(parse_color(Some("#30D158"), "#30D158"), alpha)
+                        } else if hovered(copy_r) {
+                            glass_hover
+                        } else {
+                            glass
+                        },
+                        white,
+                        alpha,
+                    );
+                    new_hits.push(SheetHit {
+                        rect: copy_r,
+                        action: SheetClickAction::NetworkCopyIp,
+                        tooltip: Some("Copy local IPv4 address".to_string()),
+                    });
+                    bx = copy_r.right + 8.0;
+                }
+                if net.has_wifi_radio {
+                    let wifi_r = D2D_RECT_F { left: bx, top: y, right: (bx + 108.0).min(x0 + inner_w), bottom: y + 34.0 };
+                    let wbg = if net.wifi_on {
+                        color_with_alpha(parse_color(Some("#0A84FF"), "#0A84FF"), alpha)
+                    } else if hovered(wifi_r) {
+                        glass_hover
+                    } else {
+                        glass
+                    };
+                    draw_pill_sized(
+                        d2d,
+                        wifi_r,
+                        if net.wifi_on { "Wi-Fi: On" } else { "Wi-Fi: Off" },
+                        12.0,
+                        wbg,
+                        white,
+                        alpha,
+                    );
+                    new_hits.push(SheetHit {
+                        rect: wifi_r,
+                        action: SheetClickAction::NetworkToggleWifi,
+                        tooltip: None,
+                    });
+                }
+                y += 46.0;
+
+                // Connection summary box (blurred by default!)
+                let info_box = D2D_RECT_F { left: x0, top: y, right: x0 + inner_w, bottom: y + 72.0 };
+                d2d.fill_rounded_rect(info_box, 16.0, color_with_alpha(glass, 0.55));
+                d2d.draw_rounded_border(info_box, 16.0, 1.0, None, alpha);
+                if !net.loaded {
+                    d2d.draw_text(
+                        "Checking network\u{2026}",
+                        false,
+                        14.0,
+                        W_NORMAL,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                        false,
+                        true,
+                        D2D_RECT_F { left: x0 + 16.0, top: y, right: x0 + inner_w - 16.0, bottom: y + 72.0 },
+                        dim,
+                    );
+                } else if !net.snap.connected {
+                    d2d.draw_text(
+                        "Not connected",
+                        false,
+                        14.0,
+                        W_SEMIBOLD,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                        false,
+                        true,
+                        D2D_RECT_F { left: x0 + 16.0, top: y, right: x0 + inner_w - 16.0, bottom: y + 72.0 },
+                        dim,
+                    );
+                } else {
+                    let kind_lbl = if net.snap.is_wifi { "Wi-Fi" } else { "Ethernet" };
+                    let conn_name = if !net.snap.ssid.is_empty() {
+                        net.snap.ssid.clone()
+                    } else {
+                        net.snap.adapter_name.clone()
+                    };
+                    d2d.draw_icon(
+                        if net.snap.is_wifi { "\u{E701}" } else { "\u{E839}" },
+                        22.0,
+                        D2D_RECT_F { left: x0 + 12.0, top: y, right: x0 + 48.0, bottom: y + 72.0 },
+                        color_with_alpha(parse_color(Some("#30D158"), "#30D158"), alpha),
+                    );
+                    d2d.draw_text(
+                        kind_lbl,
+                        false,
+                        12.0,
+                        W_SEMIBOLD,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                        false,
+                        false,
+                        D2D_RECT_F { left: x0 + 54.0, top: y + 10.0, right: x0 + 115.0, bottom: y + 28.0 },
+                        dim,
+                    );
+                    let name_r = D2D_RECT_F { left: x0 + 112.0, top: y + 8.0, right: x0 + inner_w - 14.0, bottom: y + 30.0 };
+                    if net.reveal_sensitive {
+                        d2d.draw_text(
+                            &conn_name,
+                            false,
+                            14.0,
+                            W_SEMIBOLD,
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                            false,
+                            true,
+                            name_r,
+                            white,
+                        );
+                    } else {
+                        d2d.draw_blurred_text(
+                            &conn_name,
+                            false,
+                            14.0,
+                            W_SEMIBOLD,
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                            name_r,
+                            white,
+                        );
+                    }
+
+                    d2d.draw_text(
+                        "Local IP",
+                        false,
+                        12.0,
+                        W_SEMIBOLD,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                        false,
+                        false,
+                        D2D_RECT_F { left: x0 + 54.0, top: y + 40.0, right: x0 + 115.0, bottom: y + 58.0 },
+                        dim,
+                    );
+                    let ip_display = if net.snap.link_mbps > 0 {
+                        format!("{}  \u{2022}  {} Mbps", net.snap.ipv4, net.snap.link_mbps)
+                    } else {
+                        net.snap.ipv4.clone()
+                    };
+                    let ip_r = D2D_RECT_F { left: x0 + 112.0, top: y + 38.0, right: x0 + inner_w - 14.0, bottom: y + 60.0 };
+                    if net.reveal_sensitive {
+                        d2d.draw_text(
+                            &ip_display,
+                            false,
+                            13.0,
+                            W_NORMAL,
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                            false,
+                            true,
+                            ip_r,
+                            white,
+                        );
+                    } else {
+                        d2d.draw_blurred_text(
+                            &ip_display,
+                            false,
+                            13.0,
+                            W_NORMAL,
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                            ip_r,
+                            white,
+                        );
+                    }
+                }
+                y += 86.0;
+
+                // Wi-Fi networks list
+                if net.snap.has_wifi_iface {
+                    draw_field_label(d2d, "Wi-Fi networks", x0, y, inner_w, dim);
+                    y += 22.0;
+                    if !net.wifi_on {
+                        d2d.draw_text(
+                            "Wi-Fi is turned off.",
+                            false,
+                            13.0,
+                            W_NORMAL,
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                            DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                            false,
+                            true,
+                            D2D_RECT_F { left: x0, top: y, right: x0 + inner_w, bottom: y + 26.0 },
+                            dim,
+                        );
+                        y += 32.0;
+                    } else if net.snap.networks.is_empty() {
+                        d2d.draw_text(
+                            "No Wi-Fi networks found.",
+                            false,
+                            13.0,
+                            W_NORMAL,
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                            DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                            false,
+                            true,
+                            D2D_RECT_F { left: x0, top: y, right: x0 + inner_w, bottom: y + 26.0 },
+                            dim,
+                        );
+                        y += 32.0;
+                    } else {
+                        for w in &net.snap.networks {
+                            let is_busy = net.busy_ssid.as_deref() == Some(w.ssid.as_str());
+                            let sub = if is_busy {
+                                "Working\u{2026}".to_string()
+                            } else if w.connected {
+                                format!("Connected \u{2022} {}%", w.signal)
+                            } else if w.saved {
+                                format!("Saved \u{2022} {}%", w.signal)
+                            } else if w.secured {
+                                format!("Secured \u{2022} {}%", w.signal)
+                            } else {
+                                format!("Open \u{2022} {}%", w.signal)
+                            };
+                            let has_btn = !is_busy && (w.connected || w.saved);
+                            let text_w = if has_btn { inner_w - 116.0 } else { inner_w };
+                            let ssid_r = D2D_RECT_F {
+                                left: x0,
+                                top: y + 4.0,
+                                right: x0 + text_w,
+                                bottom: y + 25.0,
+                            };
+                            if net.reveal_sensitive {
+                                d2d.draw_text(
+                                    &w.ssid,
+                                    false,
+                                    14.0,
+                                    W_SEMIBOLD,
+                                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                                    false,
+                                    true,
+                                    ssid_r,
+                                    white,
+                                );
+                            } else {
+                                d2d.draw_blurred_text(
+                                    &w.ssid,
+                                    false,
+                                    14.0,
+                                    W_SEMIBOLD,
+                                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                                    ssid_r,
+                                    white,
+                                );
+                            }
+                            d2d.draw_text(
+                                &sub,
+                                false,
+                                12.0,
+                                W_NORMAL,
+                                DWRITE_TEXT_ALIGNMENT_LEADING,
+                                DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                                false,
+                                true,
+                                D2D_RECT_F { left: x0, top: y + 26.0, right: x0 + text_w, bottom: y + 46.0 },
+                                dim,
+                            );
+                            if has_btn {
+                                let btn_r = D2D_RECT_F {
+                                    left: x0 + inner_w - 106.0,
+                                    top: y + 8.0,
+                                    right: x0 + inner_w,
+                                    bottom: y + 42.0,
+                                };
+                                let bg = if !w.connected {
+                                    color_with_alpha(parse_color(Some("#0A84FF"), "#0A84FF"), alpha)
+                                } else if hovered(btn_r) {
+                                    glass_hover
+                                } else {
+                                    glass
+                                };
+                                draw_pill_sized(
+                                    d2d,
+                                    btn_r,
+                                    if w.connected { "Disconnect" } else { "Connect" },
+                                    13.0,
+                                    bg,
+                                    white,
+                                    alpha,
+                                );
+                                new_hits.push(SheetHit {
+                                    rect: btn_r,
+                                    action: if w.connected {
+                                        SheetClickAction::NetworkDisconnect
+                                    } else {
+                                        SheetClickAction::NetworkConnect(w.clone())
+                                    },
+                                    tooltip: None,
+                                });
+                            }
+                            y += 50.0;
+                        }
+                    }
+                }
+                y += 10.0;
+                let set_r = D2D_RECT_F {
+                    left: x0 + inner_w - 180.0,
+                    top: y,
+                    right: x0 + inner_w,
+                    bottom: y + 40.0,
+                };
+                draw_pill(
+                    d2d,
+                    set_r,
+                    "Network settings",
+                    if hovered(set_r) { glass_hover } else { glass },
+                    white,
+                    alpha,
+                );
+                new_hits.push(SheetHit {
+                    rect: set_r,
+                    action: SheetClickAction::NetworkSettings,
+                    tooltip: None,
+                });
+            }
             SheetKind::Editor(ed) => {
                 if ed.is_custom {
                     // Name field
@@ -801,6 +1500,103 @@ impl ActiveSheet {
                         action: SheetClickAction::EditorFocusField(2),
                         tooltip: None,
                     });
+                    y += 42.0;
+
+                    // Working directory field
+                    draw_field_label(d2d, "Working folder (optional)", x0, y, inner_w, dim);
+                    y += 18.0;
+                    let r_wd = D2D_RECT_F { left: x0, top: y, right: x0 + inner_w, bottom: y + 32.0 };
+                    ed.work_dir.draw(d2d, r_wd, alpha);
+                    new_hits.push(SheetHit {
+                        rect: r_wd,
+                        action: SheetClickAction::EditorFocusField(3),
+                        tooltip: None,
+                    });
+                    y += 42.0;
+
+                    // Launch option toggles: Run as admin + Run hidden (no console)
+                    let r_admin = D2D_RECT_F { left: x0, top: y, right: x0 + 178.0, bottom: y + 34.0 };
+                    let r_hidden = D2D_RECT_F { left: x0 + 186.0, top: y, right: x0 + 368.0, bottom: y + 34.0 };
+                    let blue = color_with_alpha(parse_color(Some("#0A84FF"), "#0A84FF"), alpha);
+                    draw_pill_sized(
+                        d2d,
+                        r_admin,
+                        if ed.admin { "Run as admin: On" } else { "Run as admin: Off" },
+                        12.0,
+                        if ed.admin { blue } else if hovered(r_admin) { glass_hover } else { glass },
+                        white,
+                        alpha,
+                    );
+                    draw_pill_sized(
+                        d2d,
+                        r_hidden,
+                        if ed.hidden { "Run hidden: On" } else { "Run hidden: Off" },
+                        12.0,
+                        if ed.hidden { blue } else if hovered(r_hidden) { glass_hover } else { glass },
+                        white,
+                        alpha,
+                    );
+                    new_hits.push(SheetHit {
+                        rect: r_admin,
+                        action: SheetClickAction::EditorToggleAdmin,
+                        tooltip: Some("Launch elevated (UAC prompt)".to_string()),
+                    });
+                    new_hits.push(SheetHit {
+                        rect: r_hidden,
+                        action: SheetClickAction::EditorToggleHidden,
+                        tooltip: Some("Run script/command with no console window".to_string()),
+                    });
+                    y += 44.0;
+
+                    // Custom image icon browse / clear
+                    let r_img = D2D_RECT_F { left: x0, top: y, right: x0 + 178.0, bottom: y + 34.0 };
+                    draw_pill_sized(
+                        d2d,
+                        r_img,
+                        if ed.icon_path.is_some() { "Change image\u{2026}" } else { "Custom image\u{2026}" },
+                        12.0,
+                        if hovered(r_img) { glass_hover } else { glass },
+                        white,
+                        alpha,
+                    );
+                    new_hits.push(SheetHit {
+                        rect: r_img,
+                        action: SheetClickAction::EditorBrowseIcon,
+                        tooltip: Some("Use a PNG, ICO or app icon".to_string()),
+                    });
+                    if let Some(ref ip) = ed.icon_path {
+                        let r_clr = D2D_RECT_F { left: x0 + 186.0, top: y, right: x0 + 260.0, bottom: y + 34.0 };
+                        draw_pill_sized(
+                            d2d,
+                            r_clr,
+                            "Clear",
+                            12.0,
+                            if hovered(r_clr) { glass_hover } else { glass },
+                            white,
+                            alpha,
+                        );
+                        new_hits.push(SheetHit {
+                            rect: r_clr,
+                            action: SheetClickAction::EditorClearIcon,
+                            tooltip: None,
+                        });
+                        let fname = std::path::Path::new(ip)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(ip.as_str());
+                        d2d.draw_text(
+                            fname,
+                            false,
+                            12.0,
+                            W_NORMAL,
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                            false,
+                            true,
+                            D2D_RECT_F { left: x0 + 268.0, top: y, right: x0 + inner_w, bottom: y + 34.0 },
+                            dim,
+                        );
+                    }
                     y += 44.0;
 
                     // Icon picker (scrollable box up to 170px)
@@ -1034,6 +1830,36 @@ impl ActiveSheet {
                 }
                 h += 10.0 + 40.0;
             }
+            SheetKind::Displays(disp) => {
+                if !disp.loaded || disp.monitors.is_empty() {
+                    h += 34.0;
+                } else {
+                    if disp.monitors.len() > 1 {
+                        h += 46.0;
+                    }
+                    h += disp.monitors.len() as f32 * 66.0;
+                }
+            }
+            SheetKind::AudioInput(ai) => {
+                h += 24.0 + 48.0 + 24.0;
+                if ai.inputs.is_empty() {
+                    h += 34.0;
+                } else {
+                    h += ai.inputs.len() as f32 * 48.0;
+                }
+            }
+            SheetKind::Network(net) => {
+                h += 46.0 + 86.0;
+                if net.snap.has_wifi_iface {
+                    h += 22.0;
+                    if !net.wifi_on || net.snap.networks.is_empty() {
+                        h += 32.0;
+                    } else {
+                        h += net.snap.networks.len() as f32 * 50.0;
+                    }
+                }
+                h += 10.0 + 40.0;
+            }
             SheetKind::Editor(ed) => {
                 if ed.is_custom {
                     h += 18.0 + 44.0; // Name
@@ -1053,7 +1879,9 @@ impl ActiveSheet {
                         }
                         h += (rows - 1) as f32 * 37.0 + 40.0;
                     }
-                    h += 18.0 + 44.0; // Args
+                    h += 18.0 + 42.0; // Args
+                    h += 18.0 + 42.0; // WorkDir
+                    h += 44.0 + 44.0; // Admin/Hidden + Custom image
                     let cols = ((inner_w - 10.0) / 41.0).floor().max(1.0) as usize;
                     let rows = (ed.icons.len() + cols - 1) / cols;
                     let box_h = (rows as f32 * 41.0).min(170.0).max(41.0);

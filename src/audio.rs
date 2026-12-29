@@ -200,6 +200,23 @@ impl Audio {
         }
     }
 
+    pub fn mic_volume() -> Option<f64> {
+        unsafe { Self::endpoint(1)?.GetMasterVolumeLevelScalar().ok().map(|v| v as f64) }
+    }
+
+    pub fn set_mic_volume(level: f64) {
+        unsafe {
+            let Some(v) = Self::endpoint(1) else {
+                return;
+            };
+            let g = GUID::zeroed();
+            let _ = v.SetMasterVolumeLevelScalar(level.clamp(0.0, 1.0) as f32, &g);
+            if level > 0.0 {
+                let _ = v.SetMute(BOOL(0), &g);
+            }
+        }
+    }
+
     pub fn muted(flow: i32) -> Option<bool> {
         unsafe { Self::endpoint(flow)?.GetMute().ok().map(|b| b.as_bool()) }
     }
@@ -289,6 +306,41 @@ impl Audio {
                 let _ = policy.set_default_endpoint(PCWSTR(w.as_ptr()), role);
             }
         }
+    }
+
+    pub fn inputs() -> Vec<AudioOutput> {
+        let mut out = Vec::new();
+        unsafe {
+            let Some(e) = Self::enumerator() else {
+                return out;
+            };
+            let current = e
+                .GetDefaultAudioEndpoint(eCapture, eMultimedia)
+                .ok()
+                .and_then(|d| Self::device_id(&d));
+            let Ok(coll) = e.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) else {
+                return out;
+            };
+            let count = coll.GetCount().unwrap_or(0);
+            for i in 0..count {
+                if let Ok(dev) = coll.Item(i) {
+                    if let Some(id) = Self::device_id(&dev) {
+                        let is_default = current.as_deref() == Some(id.as_str());
+                        let name = Self::device_name(&dev);
+                        out.push(AudioOutput {
+                            id,
+                            name,
+                            is_default,
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn set_input(id: &str) {
+        Self::set_output(id);
     }
 
     pub fn can_route() -> bool {
