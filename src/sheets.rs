@@ -460,7 +460,7 @@ impl ActiveSheet {
         let glass = color_with_alpha(parse_color(Some("#2BFFFFFF"), "#FFFFFF"), alpha);
         let glass_hover = color_with_alpha(parse_color(Some("#44FFFFFF"), "#FFFFFF"), alpha);
 
-        // Title
+        // Title (leave room on the right for the pinned close button)
         d2d.draw_text(
             self.title(),
             false,
@@ -473,7 +473,7 @@ impl ActiveSheet {
             D2D_RECT_F {
                 left: x0,
                 top: y,
-                right: x0 + inner_w,
+                right: x0 + inner_w - 34.0,
                 bottom: y + 30.0,
             },
             white,
@@ -1440,36 +1440,36 @@ impl ActiveSheet {
                 if ed.is_custom {
                     // Name field
                     draw_field_label(d2d, "Name", x0, y, inner_w, dim);
-                    y += 18.0;
-                    let r_label = D2D_RECT_F { left: x0, top: y, right: x0 + inner_w, bottom: y + 32.0 };
+                    y += 16.0;
+                    let r_label = D2D_RECT_F { left: x0, top: y, right: x0 + inner_w, bottom: y + 30.0 };
                     ed.label.draw(d2d, r_label, alpha);
                     new_hits.push(SheetHit {
                         rect: r_label,
                         action: SheetClickAction::EditorFocusField(0),
                         tooltip: None,
                     });
-                    y += 44.0;
+                    y += 38.0;
 
                     // Target field
                     draw_field_label(d2d, "Opens (app, file, folder or web address)", x0, y, inner_w, dim);
-                    y += 18.0;
-                    let r_target = D2D_RECT_F { left: x0, top: y, right: x0 + inner_w, bottom: y + 32.0 };
+                    y += 16.0;
+                    let r_target = D2D_RECT_F { left: x0, top: y, right: x0 + inner_w, bottom: y + 30.0 };
                     ed.target.draw(d2d, r_target, alpha);
                     new_hits.push(SheetHit {
                         rect: r_target,
                         action: SheetClickAction::EditorFocusField(1),
                         tooltip: None,
                     });
-                    y += 40.0;
+                    y += 36.0;
 
                     // Browse & Windows page buttons
-                    let r_browse = D2D_RECT_F { left: x0, top: y, right: x0 + 130.0, bottom: y + 34.0 };
-                    let r_pages = D2D_RECT_F { left: x0 + 138.0, top: y, right: x0 + 298.0, bottom: y + 34.0 };
+                    let r_browse = D2D_RECT_F { left: x0, top: y, right: x0 + 130.0, bottom: y + 32.0 };
+                    let r_pages = D2D_RECT_F { left: x0 + 138.0, top: y, right: x0 + 298.0, bottom: y + 32.0 };
                     draw_pill(d2d, r_browse, "Browse\u{2026}", if hovered(r_browse) { glass_hover } else { glass }, white, alpha);
                     draw_pill(d2d, r_pages, "Windows page\u{2026}", if hovered(r_pages) { glass_hover } else { glass }, white, alpha);
                     new_hits.push(SheetHit { rect: r_browse, action: SheetClickAction::EditorBrowse, tooltip: None });
                     new_hits.push(SheetHit { rect: r_pages, action: SheetClickAction::EditorTogglePages, tooltip: None });
-                    y += 46.0;
+                    y += 40.0;
 
                     // Optional expanded Windows pages chips
                     if ed.pages_open {
@@ -1487,36 +1487,36 @@ impl ActiveSheet {
                             new_hits.push(SheetHit { rect: chip, action: SheetClickAction::EditorPickPage(pi), tooltip: None });
                             cx += cw + 7.0;
                         }
-                        y = cy + 40.0;
+                        y = cy + 38.0;
                     }
 
                     // Arguments field
                     draw_field_label(d2d, "Arguments (optional)", x0, y, inner_w, dim);
-                    y += 18.0;
-                    let r_args = D2D_RECT_F { left: x0, top: y, right: x0 + inner_w, bottom: y + 32.0 };
+                    y += 16.0;
+                    let r_args = D2D_RECT_F { left: x0, top: y, right: x0 + inner_w, bottom: y + 30.0 };
                     ed.args.draw(d2d, r_args, alpha);
                     new_hits.push(SheetHit {
                         rect: r_args,
                         action: SheetClickAction::EditorFocusField(2),
                         tooltip: None,
                     });
-                    y += 42.0;
+                    y += 38.0;
 
                     // Working directory field
                     draw_field_label(d2d, "Working folder (optional)", x0, y, inner_w, dim);
-                    y += 18.0;
-                    let r_wd = D2D_RECT_F { left: x0, top: y, right: x0 + inner_w, bottom: y + 32.0 };
+                    y += 16.0;
+                    let r_wd = D2D_RECT_F { left: x0, top: y, right: x0 + inner_w, bottom: y + 30.0 };
                     ed.work_dir.draw(d2d, r_wd, alpha);
                     new_hits.push(SheetHit {
                         rect: r_wd,
                         action: SheetClickAction::EditorFocusField(3),
                         tooltip: None,
                     });
-                    y += 42.0;
+                    y += 38.0;
 
                     // Launch option toggles: Run as admin + Run hidden (no console)
-                    let r_admin = D2D_RECT_F { left: x0, top: y, right: x0 + 178.0, bottom: y + 34.0 };
-                    let r_hidden = D2D_RECT_F { left: x0 + 186.0, top: y, right: x0 + 368.0, bottom: y + 34.0 };
+                    let r_admin = D2D_RECT_F { left: x0, top: y, right: x0 + 178.0, bottom: y + 32.0 };
+                    let r_hidden = D2D_RECT_F { left: x0 + 186.0, top: y, right: x0 + 368.0, bottom: y + 32.0 };
                     let blue = color_with_alpha(parse_color(Some("#0A84FF"), "#0A84FF"), alpha);
                     draw_pill_sized(
                         d2d,
@@ -1546,10 +1546,10 @@ impl ActiveSheet {
                         action: SheetClickAction::EditorToggleHidden,
                         tooltip: Some("Run script/command with no console window".to_string()),
                     });
-                    y += 44.0;
+                    y += 40.0;
 
                     // Custom image icon browse / clear
-                    let r_img = D2D_RECT_F { left: x0, top: y, right: x0 + 178.0, bottom: y + 34.0 };
+                    let r_img = D2D_RECT_F { left: x0, top: y, right: x0 + 178.0, bottom: y + 32.0 };
                     draw_pill_sized(
                         d2d,
                         r_img,
@@ -1565,7 +1565,7 @@ impl ActiveSheet {
                         tooltip: Some("Use a PNG, ICO or app icon".to_string()),
                     });
                     if let Some(ref ip) = ed.icon_path {
-                        let r_clr = D2D_RECT_F { left: x0 + 186.0, top: y, right: x0 + 260.0, bottom: y + 34.0 };
+                        let r_clr = D2D_RECT_F { left: x0 + 186.0, top: y, right: x0 + 260.0, bottom: y + 32.0 };
                         draw_pill_sized(
                             d2d,
                             r_clr,
@@ -1593,20 +1593,20 @@ impl ActiveSheet {
                             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                             false,
                             true,
-                            D2D_RECT_F { left: x0 + 268.0, top: y, right: x0 + inner_w, bottom: y + 34.0 },
+                            D2D_RECT_F { left: x0 + 268.0, top: y, right: x0 + inner_w, bottom: y + 32.0 },
                             dim,
                         );
                     }
-                    y += 44.0;
+                    y += 40.0;
 
-                    // Icon picker (scrollable box up to 170px)
+                    // Icon picker (scrollable box up to 123px so Cancel & Save fit cleanly on screen)
                     draw_field_label(d2d, "Icon", x0, y, inner_w, dim);
-                    y += 20.0;
+                    y += 18.0;
                     let cell_step = 41.0; // 34 + 7
                     let cols = ((inner_w - 10.0) / cell_step).floor().max(1.0) as usize;
                     let rows = (ed.icons.len() + cols - 1) / cols;
                     ed.icon_content_h = rows as f32 * cell_step;
-                    let box_h = ed.icon_content_h.min(170.0).max(41.0);
+                    let box_h = ed.icon_content_h.min(123.0).max(41.0);
                     let icon_vp = D2D_RECT_F {
                         left: x0,
                         top: y,
@@ -1669,10 +1669,10 @@ impl ActiveSheet {
                         false,
                         alpha,
                     );
-                    y += box_h + 10.0;
+                    y += box_h + 8.0;
 
                     if !ed.showing_all_icons {
-                        let r_all = D2D_RECT_F { left: x0, top: y, right: x0 + 150.0, bottom: y + 34.0 };
+                        let r_all = D2D_RECT_F { left: x0, top: y, right: x0 + 150.0, bottom: y + 32.0 };
                         draw_pill_sized(
                             d2d,
                             r_all,
@@ -1687,13 +1687,13 @@ impl ActiveSheet {
                             action: SheetClickAction::EditorShowAllIcons,
                             tooltip: None,
                         });
-                        y += 46.0;
+                        y += 42.0;
                     }
                 }
 
                 // Colour palette
                 draw_field_label(d2d, "Colour", x0, y, inner_w, dim);
-                y += 22.0;
+                y += 20.0;
                 let mut cx = x0;
                 for &col_opt in PALETTE {
                     let sw = D2D_RECT_F { left: cx, top: y, right: cx + 30.0, bottom: y + 30.0 };
@@ -1733,15 +1733,34 @@ impl ActiveSheet {
                     });
                     cx += 37.0;
                 }
-                y += 46.0;
+                y += 44.0;
 
-                // Save button
+                // Cancel & Save buttons
                 let r_save = D2D_RECT_F {
-                    left: x0 + inner_w - 130.0,
+                    left: x0 + inner_w - 120.0,
                     top: y,
                     right: x0 + inner_w,
-                    bottom: y + 40.0,
+                    bottom: y + 38.0,
                 };
+                let r_cancel = D2D_RECT_F {
+                    left: r_save.left - 120.0,
+                    top: y,
+                    right: r_save.left - 10.0,
+                    bottom: y + 38.0,
+                };
+                draw_pill(
+                    d2d,
+                    r_cancel,
+                    "Cancel",
+                    if hovered(r_cancel) { glass_hover } else { glass },
+                    white,
+                    alpha,
+                );
+                new_hits.push(SheetHit {
+                    rect: r_cancel,
+                    action: SheetClickAction::Close,
+                    tooltip: None,
+                });
                 draw_pill(
                     d2d,
                     r_save,
@@ -1761,6 +1780,26 @@ impl ActiveSheet {
         unsafe {
             d2d.dc.PopAxisAlignedClip();
         }
+
+        // Pinned top-right close button (`×`) drawn outside the scroll clip so every sheet
+        // always has an obvious, reachable close control.
+        let close_r = D2D_RECT_F {
+            left: self.card_rect.right - pad - 30.0,
+            top: self.card_rect.top + pad - 2.0,
+            right: self.card_rect.right - pad,
+            bottom: self.card_rect.top + pad + 28.0,
+        };
+        let close_hovered = mouse.0 >= close_r.left
+            && mouse.0 <= close_r.right
+            && mouse.1 >= close_r.top
+            && mouse.1 <= close_r.bottom;
+        d2d.fill_rounded_rect(
+            close_r,
+            15.0,
+            if close_hovered { glass_hover } else { glass },
+        );
+        d2d.draw_rounded_border(close_r, 15.0, 1.0, None, alpha);
+        d2d.draw_icon("\u{E711}", 12.0, close_r, white);
 
         // Main sheet slim scrollbar
         let sb_hover = mouse.0 >= self.viewport_rect.right - 12.0
@@ -1786,6 +1825,12 @@ impl ActiveSheet {
                 Some(h)
             })
             .collect();
+        // Always include the pinned close button on top so it's clickable regardless of scroll.
+        self.hits.push(SheetHit {
+            rect: close_r,
+            action: SheetClickAction::Close,
+            tooltip: Some("Close (Esc)".to_string()),
+        });
     }
 
     fn measure_content(&self, d2d: &D2dRenderer, config: &Config, inner_w: f32) -> f32 {
@@ -1862,9 +1907,9 @@ impl ActiveSheet {
             }
             SheetKind::Editor(ed) => {
                 if ed.is_custom {
-                    h += 18.0 + 44.0; // Name
-                    h += 18.0 + 40.0; // Target
-                    h += 46.0; // Browse/Pages
+                    h += 16.0 + 38.0; // Name
+                    h += 16.0 + 36.0; // Target
+                    h += 40.0; // Browse/Pages
                     if ed.pages_open {
                         let mut cx = 0.0f32;
                         let mut rows = 1usize;
@@ -1877,20 +1922,20 @@ impl ActiveSheet {
                             }
                             cx += cw + 7.0;
                         }
-                        h += (rows - 1) as f32 * 37.0 + 40.0;
+                        h += (rows - 1) as f32 * 37.0 + 38.0;
                     }
-                    h += 18.0 + 42.0; // Args
-                    h += 18.0 + 42.0; // WorkDir
-                    h += 44.0 + 44.0; // Admin/Hidden + Custom image
+                    h += 16.0 + 38.0; // Args
+                    h += 16.0 + 38.0; // WorkDir
+                    h += 40.0 + 40.0; // Admin/Hidden + Custom image
                     let cols = ((inner_w - 10.0) / 41.0).floor().max(1.0) as usize;
                     let rows = (ed.icons.len() + cols - 1) / cols;
-                    let box_h = (rows as f32 * 41.0).min(170.0).max(41.0);
-                    h += 20.0 + box_h + 10.0;
+                    let box_h = (rows as f32 * 41.0).min(123.0).max(41.0);
+                    h += 18.0 + box_h + 8.0;
                     if !ed.showing_all_icons {
-                        h += 46.0;
+                        h += 42.0;
                     }
                 }
-                h += 22.0 + 46.0 + 40.0; // Colour + Save
+                h += 20.0 + 44.0 + 38.0; // Colour + Cancel/Save
             }
         }
         h

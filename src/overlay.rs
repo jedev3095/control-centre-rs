@@ -76,8 +76,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_MENU,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE,
+    VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_INFO, NIIF_INFO, NIM_MODIFY, NOTIFYICONDATAW};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -663,6 +663,7 @@ impl Overlay {
         if already_same_monitor {
             unsafe {
                 let _ = SetForegroundWindow(hwnd);
+                let _ = SetFocus(hwnd);
             }
             return;
         }
@@ -715,6 +716,7 @@ impl Overlay {
         }
         unsafe {
             let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(hwnd);
         }
     }
 
@@ -2298,6 +2300,11 @@ impl OverlayInner {
     fn close_sheet(&mut self) {
         self.sheet = None;
         self.drag_sheet_text = false;
+        self.drag_sheet_slider = None;
+        self.hovered_hit_idx = None;
+        self.hovered_tooltip = None;
+        self.ui_dirty = true;
+        self.drawn_amount = -1.0;
         self.sync_caret_timer(false);
         self.mark_dirty();
     }
@@ -5606,10 +5613,15 @@ impl OverlayInner {
     }
 
     fn on_rbutton_up(&mut self, pt: (f32, f32)) {
-        if self.sheet.is_some() || self.mixer_open {
+        if let Some(ref sheet) = self.sheet {
+            if sheet.is_ready() && !point_in_rect(pt, sheet.card_rect) {
+                self.close_sheet();
+            }
             return;
         }
-        let _ = pt;
+        if self.mixer_open {
+            return;
+        }
         self.set_editing(!self.editing);
     }
 
@@ -6871,7 +6883,15 @@ impl OverlayInner {
         }
         if msg == WM_APP_DIALOG {
             Self::run_deferred_dialog(&*ptr, hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(hwnd);
             return LRESULT(0);
+        }
+        if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONUP {
+            // Ensure keyboard focus (Escape, typing in Editor, shortcuts) always routes here.
+            // Done before borrowing RefCell so nested WM_ACTIVATE / WM_SETFOCUS never collide.
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(hwnd);
         }
         let Ok(mut this) = (*ptr).try_borrow_mut() else {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -7245,4 +7265,120 @@ pub fn generate_preview_wallpaper(w: usize, h: usize) -> Vec<u8> {
         }
     }
     px
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gallery_and_editor_sheets_can_be_closed_all_ways() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            );
+        }
+        let ov = Overlay::new(Config::default_layout());
+        let mut st = ov.inner.borrow_mut();
+        st.dpi = 96.0;
+        st.screen_w = 1920.0;
+        st.screen_h = 1080.0;
+        st.visible = true;
+        st.editing = true;
+
+        // Create an offscreen D2D target so ActiveSheet::draw populates card_rect & hits.
+        let (dev, _ctx) = st.ensure_still_device().expect("D3D11 device");
+        if st.d2d.is_none() {
+            st.d2d = Some(D2dRenderer::new(&dev).expect("D2dRenderer"));
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 1920,
+            Height: 1080,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            ..Default::default()
+        };
+        let mut tex: Option<ID3D11Texture2D> = None;
+        unsafe {
+            dev.CreateTexture2D(&desc, None, Some(&mut tex)).unwrap();
+        }
+        let tex = tex.unwrap();
+        let surf: IDXGISurface = tex.cast().unwrap();
+        let _target = st.d2d.as_ref().unwrap().bind_surface(&surf, 96.0).unwrap();
+
+        let draw_once = |st: &mut OverlayInner| {
+            let _ = st.draw_ui_onto_dc(1.0, 1.0, false);
+        };
+
+        // 1. Gallery: close via pinned X button
+        st.open_gallery();
+        draw_once(&mut st);
+        let close_pt = {
+            let s = st.sheet.as_ref().unwrap();
+            let h = s
+                .hits
+                .iter()
+                .rev()
+                .find(|h| h.action == SheetClickAction::Close)
+                .expect("Gallery should have pinned X close hit");
+            ((h.rect.left + h.rect.right) * 0.5, (h.rect.top + h.rect.bottom) * 0.5)
+        };
+        st.on_lbutton_down(close_pt);
+        st.on_lbutton_up(close_pt);
+        assert!(st.sheet.is_none(), "Gallery should close when clicking X");
+
+        // 2. Gallery: close via left-click outside
+        st.open_gallery();
+        draw_once(&mut st);
+        st.on_lbutton_down((20.0, 20.0));
+        st.on_lbutton_up((20.0, 20.0));
+        assert!(st.sheet.is_none(), "Gallery should close on left-click outside");
+
+        // 3. Gallery: close via right-click outside
+        st.open_gallery();
+        draw_once(&mut st);
+        st.on_rbutton_up((20.0, 20.0));
+        assert!(st.sheet.is_none(), "Gallery should close on right-click outside");
+
+        // 4. Gallery: close via Escape
+        st.open_gallery();
+        draw_once(&mut st);
+        st.on_keydown(VK_ESCAPE.0 as u32);
+        assert!(st.sheet.is_none(), "Gallery should close on Escape");
+
+        // 5. Editor: has both X and Cancel buttons plus visible Save button, and closes cleanly
+        let custom_idx = st
+            .config
+            .tiles
+            .iter()
+            .position(|t| t.tile_type == "custom")
+            .expect("default layout has custom button");
+        st.open_tile_options(custom_idx);
+        draw_once(&mut st);
+        let (close_count, cancel_pt, has_save) = {
+            let s = st.sheet.as_ref().unwrap();
+            let closes: Vec<_> = s
+                .hits
+                .iter()
+                .filter(|h| h.action == SheetClickAction::Close)
+                .collect();
+            let has_save = s.hits.iter().any(|h| h.action == SheetClickAction::EditorSave);
+            let first = closes[0];
+            (
+                closes.len(),
+                ((first.rect.left + first.rect.right) * 0.5, (first.rect.top + first.rect.bottom) * 0.5),
+                has_save,
+            )
+        };
+        assert!(close_count >= 2, "Editor should have both Cancel and X close buttons");
+        assert!(has_save, "Editor Save button should be visible without scrolling at 1080p");
+        st.on_lbutton_down(cancel_pt);
+        st.on_lbutton_up(cancel_pt);
+        assert!(st.sheet.is_none(), "Editor should close when clicking Cancel");
+    }
 }
